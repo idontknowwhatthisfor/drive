@@ -4,6 +4,7 @@
 #include "gl.hpp"
 #include "mathx.hpp"
 #include "mesh.hpp"
+#include "noise.hpp"
 
 // the light and air, the same in every pass so fog meets the sky at the horizon
 struct atmosphere {
@@ -75,8 +76,30 @@ void main() {
     colour = vec4(toSrgb(fogged(c, vPos)), 1.0);
 })";
 
-// the ground: a flat sheet under the camera, its pattern from world position (render-relative +
-// uPatternOffset, the origin wrapped to the pattern's period so it stays small)
+// the ground: a grid around the camera, displaced on the GPU by the land's height (terrain::field's
+// GLSL twin), so the road (built on the CPU from the same function) sits exactly on it. Its grass
+// pattern comes from world position (render-relative + uPatternOffset, the origin wrapped to the
+// pattern's period so it stays small)
+inline std::string groundVs() {
+    return std::string("#version 330 core\n") + terrain::field::glsl() + R"(
+layout(location = 0) in vec3 aPos;
+uniform mat4 uViewProj;
+uniform vec2 uGridCenter;
+out vec3 vPos, vNormal, vColour;
+void main() {
+    vec2 p = aPos.xz + uGridCenter;  // render-relative
+    vec2 q = p + uTerrainOffset;     // on the land's lattice
+    float h = terrainHeight(q);
+    const float e = 1.0;
+    float dx = terrainHeight(q + vec2(e, 0.0)) - terrainHeight(q - vec2(e, 0.0));
+    float dz = terrainHeight(q + vec2(0.0, e)) - terrainHeight(q - vec2(0.0, e));
+    vNormal = normalize(vec3(-dx / (2.0 * e), 1.0, -dz / (2.0 * e)));
+    vPos = vec3(p.x, h, p.y);
+    vColour = vec3(1.0);
+    gl_Position = uViewProj * vec4(vPos, 1.0);
+})";
+}
+
 inline const char *GROUND_FS_MAIN = R"(
 in vec3 vPos, vNormal, vColour;
 uniform vec2 uPatternOffset;
@@ -90,25 +113,15 @@ float vnoise(vec2 p, float n) {
     i = mod(i, n);
     return mix(mix(hash(i), hash(vec2(i1.x, i.y)), u.x), mix(hash(vec2(i.x, i1.y)), hash(i1), u.x), u.y);
 }
-// 1 on a line of the given period and width (m), anti-aliased: a line thinner than a pixel is drawn a
-// pixel wide and dimmed to match, and lines fade out where their spacing nears the pixel size (moire)
-float gridLine(vec2 p, float period, float width) {
-    vec2 q = abs(fract(p / period + 0.5) - 0.5) * period;
-    vec2 w = fwidth(p);
-    vec2 drawn = max(vec2(width), w);
-    vec2 l = (1.0 - smoothstep(drawn * 0.5, drawn * 0.5 + w, q)) * (width / drawn);
-    vec2 fade = 1.0 - smoothstep(vec2(0.04), vec2(0.15), w / period);
-    return max(l.x * fade.x, l.y * fade.y);
-}
 void main() {
     vec2 p = vPos.xz + uPatternOffset;
     // every scale divides the 1000 m period (uPatternOffset wraps by it): 25, 100, 400 cells
     float n = vnoise(p / 40.0, 25.0) * 0.6 + vnoise(p / 10.0, 100.0) * 0.3 + vnoise(p / 2.5, 400.0) * 0.1;
     vec3 grass = mix(vec3(0.09, 0.15, 0.04), vec3(0.24, 0.29, 0.10), n);
-    float minor = gridLine(p, 5.0, 0.10), major = gridLine(p, 50.0, 0.40);
-    vec3 c = mix(grass, vec3(0.42, 0.42, 0.30), max(minor * 0.55, major * 0.9));
-    c = lit(c, vec3(0.0, 1.0, 0.0));
-    colour = vec4(toSrgb(fogged(c, vPos)), 1.0);
+    vec3 dry = vec3(0.30, 0.27, 0.14);
+    vec3 n3 = normalize(vNormal);
+    vec3 c = mix(grass, dry, smoothstep(0.03, 0.12, 1.0 - n3.y) * 0.6);  // steeper ground a little drier
+    colour = vec4(toSrgb(fogged(lit(c, n3), vPos)), 1.0);
 })";
 
 inline const char *SKY_VS = R"(#version 330 core
@@ -139,14 +152,26 @@ public:
 
     void init() {
         meshProg = gl::program(shaders::MESH_VS, shaders::fragment(shaders::MESH_FS_MAIN).c_str(), "mesh");
-        groundProg = gl::program(shaders::MESH_VS, shaders::fragment(shaders::GROUND_FS_MAIN).c_str(), "ground");
+        groundProg = gl::program(shaders::groundVs().c_str(), shaders::fragment(shaders::GROUND_FS_MAIN).c_str(), "ground");
         skyProg = gl::program(shaders::SKY_VS, shaders::fragment(shaders::SKY_FS_MAIN).c_str(), "sky");
         glGenVertexArrays(1, &emptyVao);  // the sky's full-screen triangle has no attributes, but core needs a VAO
 
-        // the ground sheet: one quad, GROUND_HALF around the camera, moved with it every frame
+        // the ground grid: (2 GRID_N + 1)^2 vertices, about 1.5 m apart under the camera and spreading
+        // to ~90 m at GROUND_HALF (offset(i) = 1.5 i + c i^3). Flat here; the shader lifts each vertex
         meshData g;
-        const float H = GROUND_HALF;
-        g.quad({-H, 0.f, H}, {H, 0.f, H}, {H, 0.f, -H}, {-H, 0.f, -H}, {1.f, 1.f, 1.f});
+        const int N = GRID_N;
+        const float c3 = (GROUND_HALF - 1.5f * N) / static_cast<float>(N * N * N);
+        auto off = [c3](int i) { return 1.5f * i + c3 * static_cast<float>(i * i * i); };
+        const int W = 2 * N + 1;
+        g.v.reserve(static_cast<std::size_t>(W * W));
+        for (int j = -N; j <= N; j++)
+            for (int i = -N; i <= N; i++) g.v.push_back({{off(i), 0.f, off(j)}, {0.f, 1.f, 0.f}, {1.f, 1.f, 1.f}});
+        for (int j = 0; j < W - 1; j++)
+            for (int i = 0; i < W - 1; i++) {
+                auto a = static_cast<std::uint32_t>(j * W + i), b = a + 1, d = a + static_cast<std::uint32_t>(W), c = d + 1;
+                // counter-clockwise from above: x right, z towards the viewer
+                for (std::uint32_t k : {a, d, c, a, c, b}) g.idx.push_back(k);
+            }
         ground.upload(g);
 
         glEnable(GL_DEPTH_TEST);
@@ -161,8 +186,8 @@ public:
         if (emptyVao) glDeleteVertexArrays(1, &emptyVao);
     }
 
-    // start a frame: clear, sky, ground. The caller then draws meshes with drawMesh
-    void begin(const frameView &v) {
+    // start a frame: clear, sky, ground. The caller then draws meshes with drawMesh, the road with drawRoad
+    void begin(const frameView &v, const terrain::field &land) {
         view = v;
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -183,10 +208,21 @@ public:
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
 
-        // ground under the camera; its pattern keeps to the world
+        // ground under the camera, its vertices on a fixed world lattice (the grid moves in GRID_SNAP
+        // steps; the render origin is a multiple of it), its height and pattern from world position
         glUseProgram(groundProg);
         setAtmosphere(groundProg);
-        setMatrices(groundProg, translate({v.eye.x, 0.f, v.eye.z}));
+        setMatrices(groundProg, identity());
+        auto snap = [](double origin, float eye) {
+            double w = origin + eye;
+            return static_cast<float>(std::floor(w / GRID_SNAP) * GRID_SNAP - origin);
+        };
+        glUniform2f(glGetUniformLocation(groundProg, "uGridCenter"), snap(v.origin.x, v.eye.x), snap(v.origin.z, v.eye.z));
+        auto wrapLand = [](double a) { return static_cast<float>(a - std::floor(a / terrain::PERIOD) * terrain::PERIOD); };
+        glUniform2f(glGetUniformLocation(groundProg, "uTerrainOffset"), wrapLand(v.origin.x), wrapLand(v.origin.z));
+        GLuint salts[terrain::NUM_OCTAVES];
+        for (int o = 0; o < terrain::NUM_OCTAVES; o++) salts[o] = land.salt(o);
+        glUniform1uiv(glGetUniformLocation(groundProg, "uSalt"), terrain::NUM_OCTAVES, salts);
         // the pattern repeats every PATTERN_PERIOD (grid lines and noise both divide it), so the origin
         // is wrapped to it: the pattern stays continuous when the origin jumps, and the offset small
         auto wrap = [](double a) { return static_cast<float>(a - std::floor(a / PATTERN_PERIOD) * PATTERN_PERIOD); };
@@ -202,7 +238,19 @@ public:
         m.draw();
     }
 
-    static constexpr float GROUND_HALF = 6000.f;      // m: fog hides it long before the edge
+    // the road: a few cm above the land, which the coarser ground grid only approximates, so it is
+    // pulled towards the camera in depth (by more far away, where the grid is coarse and depth precision
+    // too) to always win over the ground under it
+    void drawRoad(const gpuMesh &m, const mat4 &model) {
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-1.f, -4.f);
+        drawMesh(m, model);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+    }
+
+    static constexpr int GRID_N = 128;                // ground grid: 2 GRID_N + 1 vertices a side
+    static constexpr double GRID_SNAP = 32.0;         // m: the grid follows the camera in these steps
+    static constexpr float GROUND_HALF = 4000.f;      // m: fog hides it long before the edge
     static constexpr double PATTERN_PERIOD = 1000.0;  // m: the ground pattern's repeat
 
 private:

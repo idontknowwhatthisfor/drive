@@ -136,29 +136,46 @@ Each phase ends with something runnable.
 - Measured: LaFerrari at full throttle reaches 356 km/h in 7th and 5.1 km in 60 s; frames at the
   display's 120 Hz, under 2 ms of work on average (physics included).
 
-### Phase 2: the road
-- The road is a sequence of seeded segments (straights, constant-radius arcs, clothoid transitions
-  between them, so curvature never jumps) with a vertical profile from smooth noise, grade capped at
-  ~10%.
-- Chunks of ~200 m are generated ~2 km ahead and dropped ~300 m behind; positions are kept relative
-  to a floating origin, re-centred when the car is far from it, so floats stay precise forever.
-- Meshes: asphalt, edge lines, centre dashes, gravel shoulders. Closest-point queries: arc length,
-  lateral offset, road height and normal.
-- **Done when:** the placeholder car follows the road centre at engine speed with the grade fed to
-  the engine, and the climbs are audible.
+### Phase 2: the road (done)
+- **The land's height is one function in two languages** (`src/noise.hpp`): three octaves of value
+  noise (1600 m / 38 m, 480 m / 9 m, 160 m / 2.2 m) on integer-hashed lattices that repeat every
+  192 km, in C++ for the road and physics and in GLSL for the ground. They agree to well under a
+  millimetre, so the road sits 5 cm above the land with no gaps. (This brings part of phase 4 forward:
+  the ground is no longer flat.)
+- **The ground** is a 257 x 257 grid around the camera, about 1.5 m apart near it and 90 m at 4 km,
+  moved in 32 m steps and displaced on the GPU; normals from the same function.
+- **The road** (`src/road.hpp`) is a curvature profile: straights (60-450 m), arcs (radius 140-1400 m,
+  log-uniform), clothoid transitions (50-140 m) between them, S-bends 60 % of the time. Sampled every
+  metre (Simpson-integrated heading), its height from the land, so grades come from the hills (at most
+  ~10 %) and it banks with the land's cross-slope.
+- **It never crosses itself:** the heading stays within 80 degrees of the start's, with each curve's
+  transitions and the last curve's wind-down budgeted before it is planned.
+- **Streaming:** samples 2.2 km ahead and 400 m behind; meshes in 200 m chunks (two 3.5 m lanes,
+  edge lines, 4 m / 8 m centre dashes, 1.5 m gravel shoulders), each relative to its own anchor; drawn
+  with a depth offset so the coarser ground never shows through.
+- **Queries:** `at(s)` (centre line), `closest(x, z, hint)` (s, lateral offset, surface height), for
+  phase 3.
+- **The car** rides the centre line at `s = offset + drive.distance`, pitched by the grade and banked
+  by the land; `drive.grade` is set from the road over the wheelbase every frame. R keeps the car
+  where it is.
+- `drive --selftest [--seed n]`: 50 km of road: 1 m spacing, heading and curvature continuity, the
+  heading budget, grade under 10 %, `closest()` round trips. Passes for 11 seeds.
+- `--trace`: one line per simulated second (speed, rpm, gear, grade, radius). At 35 % throttle the
+  inline-4 drops from 5th to 4th on a 5 % climb and loses speed; it gains it back downhill.
 
 ### Phase 3: steering and the chassis
 - `car.hpp` as described above; input: A/D or ←/→ with speed-dependent rate and return-to-centre,
   W/S throttle and brake, C clutch, E/Q shifts, Z automatic/manual (engine_sim's keys where they
   exist, so they feel the same).
-- Ground contact from the road where on it, from the terrain where off it (flat ground until phase 4).
+- Ground contact from the road where on it (`closest()`), from the land (`terrain::field`) where off it.
 - The engine_simulator change (`extraResist`) for cornering drag and off-road rolling resistance.
 - Reset key (R): back on the road at the nearest centre line, heading along it, gear kept.
 - **Done when:** the car can be driven around curves at speed, runs wide when pushed, slows on grass.
 
 ### Phase 4: terrain and scenery
-- Terrain tiles (e.g. 128 m, 64×64 quads, a few levels of detail by distance) from layered noise,
-  blended down to the road height inside a corridor around it, with banks rising away.
+- The ground grid and the land's height exist (phase 2). Add: more detail in the height (smaller
+  octaves), a corridor along the road where the land is eased towards the road's own height (cut and
+  fill banks), so the road can take its own smoother vertical line instead of every bump.
 - Colour by height and slope (grass, rock, sand near low ground), done in the shader.
 - Scenery from seeded placement per tile, kept off the road corridor: low-poly trees and rocks drawn
   with instancing; roadside posts every 50 m.
@@ -200,8 +217,7 @@ Each phase ends with something runnable.
 
 ## Testing
 
-- `drive --selftest`: road continuity (position, tangent and curvature match across chunk seams),
-  floating-origin re-centring, terrain matches the road height inside the corridor.
+- `drive --selftest`: the road generator (exists, phase 2); later also the terrain corridor.
 - `drive --bench <seconds>`: headless, drives a scripted throttle/steer along the road and prints
   frame-time and physics-time stats.
 - Screenshot mode like engine_sim's (`--screenshot`, `--frames`) for visual checks of the world.

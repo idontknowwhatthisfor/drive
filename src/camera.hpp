@@ -4,6 +4,7 @@
 #pragma once
 #include "mathx.hpp"
 #include "renderer.hpp"
+#include "noise.hpp"
 
 class chaseCamera {
 public:
@@ -12,12 +13,14 @@ public:
     float lookAhead = 4.0f;    // m in front of the car, at lookHeight
     float lookHeight = 1.0f;
     float yawLag = 0.25f;      // s: how slowly it swings round after the car's heading
+    float clearAbove = 1.0f;   // m: never closer than this to the ground under it
     float fovSlow = 55.f, fovFast = 66.f, fastSpeed = 80.f;  // vertical fov (deg) at rest and at fastSpeed (m/s)
 
     void snap(float carYaw) { yaw = carYaw; }
 
     // car: world position (ground under the car's middle), heading, speed (m/s); dt: frame time (s)
-    frameView update(dvec3 car, float carYaw, double speed, float dt, float aspect) {
+    // land: the camera is kept clearAbove m over it
+    frameView update(dvec3 car, float carYaw, double speed, float dt, float aspect, const terrain::field &land) {
         // swing towards the car's heading the short way round
         float d = std::remainder(carYaw - yaw, 2.f * PI);
         yaw += d * (1.f - std::exp(-dt / yawLag));
@@ -29,6 +32,8 @@ public:
         vec3 c = toFloat(car - v.origin);
         vec3 back = headingDir(yaw) * -1.f, ahead = headingDir(carYaw);
         v.eye = c + back * distance + vec3{0.f, height, 0.f};
+        double ground = land.height(v.origin.x + v.eye.x, v.origin.z + v.eye.z);
+        v.eye.y = std::max(v.eye.y, static_cast<float>(ground - v.origin.y) + clearAbove);
         vec3 target = c + ahead * lookAhead + vec3{0.f, lookHeight, 0.f};
 
         float s = std::clamp(static_cast<float>(std::fabs(speed)) / fastSpeed, 0.f, 1.f);
@@ -39,7 +44,7 @@ public:
         v.forward = normalize(target - v.eye);
         v.right = normalize(cross(v.forward, {0.f, 1.f, 0.f}));
         v.up = cross(v.right, v.forward);
-        v.viewProj = perspective(fov, aspect, 0.1f, 2.f * worldRenderer::GROUND_HALF) * view;
+        v.viewProj = perspective(fov, aspect, 0.25f, 2.f * worldRenderer::GROUND_HALF) * view;
         return v;
     }
 

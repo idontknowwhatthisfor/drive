@@ -40,9 +40,10 @@ public:
         wheel.upload(w);
     }
 
-    // world placement: position (render-relative), heading yaw, the wheels' roll angle (rad)
-    void draw(worldRenderer &ren, vec3 pos, float yaw, float roll) const {
-        mat4 place = translate(pos) * rotateY(yaw);
+    // world placement: position (render-relative), heading yaw, pitch (nose up > 0) and bank (right
+    // side up > 0) from the ground under it, and the wheels' roll angle (rad)
+    void draw(worldRenderer &ren, vec3 pos, float yaw, float pitch, float bank, float roll) const {
+        mat4 place = translate(pos) * rotateY(yaw) * rotateX(pitch) * rotateZ(bank);
         ren.drawMesh(body, place);
         const float x = track * 0.5f, z = wheelbase * 0.5f;
         for (vec3 at : {vec3{-x, wheelRadius, -z}, vec3{x, wheelRadius, -z}, vec3{-x, wheelRadius, z}, vec3{x, wheelRadius, z}})

@@ -1,6 +1,6 @@
 // drive: an endless procedural driving game on engine_sim's engine, drivetrain and sound.
-// Phase 1: the car (a placeholder) drives straight over an endless flat ground under a sky, at the
-// speed engine_sim's drivetrain gives it, seen from a chase camera. See PLAN.md.
+// Phase 2: the car (a placeholder) follows the centre of an endless generated road over rolling land,
+// at the speed engine_sim's drivetrain gives it, the road's grade loading the engine. See PLAN.md.
 
 // GL first: see src/gl.hpp
 #include "src/gl.hpp"
@@ -22,6 +22,7 @@
 #include "src/renderer.hpp"
 #include "src/camera.hpp"
 #include "src/carbox.hpp"
+#include "src/road.hpp"
 
 #include <SFML/Window.hpp>
 
@@ -41,12 +42,15 @@ struct options {
     double throttle = -1.0;    // >= 0: hold the pedal here instead of reading W (scripted runs)
     std::string screenshot;    // save the last frame (--frames) to this PNG
     bool list = false;
+    bool selftest = false;
+    bool trace = false;        // print the drive once a simulated second
+    std::uint32_t seed = 1;    // the road and the land
 };
 
 void usage(std::FILE *out) {
     std::fprintf(out,
-                 "usage: drive [--engine-type id] [--variant name] [--engine-sim dir] [--mute] [--start] [--frames n]\n             [--throttle 0..1] [--screenshot file.png]\n"
-                 "       drive --list\n"
+                 "usage: drive [--engine-type id] [--variant name] [--engine-sim dir] [--mute] [--start] [--frames n]\n             [--throttle 0..1] [--screenshot file.png] [--seed n] [--trace]\n"
+                 "       drive --list | --selftest [--seed n]\n"
                  "keys:  Space starter   W throttle   S brake   C clutch   E/Q gear up/down\n"
                  "       T automatic/manual   Z sport (automatic) or NORMAL/DCT (manual)   I ignition\n"
                  "       M mute   K leveller   O speaker voicing   R reset   Esc quit\n");
@@ -69,6 +73,9 @@ options parseArgs(int argc, char **argv) {
         else if (a == "--throttle") o.throttle = std::clamp(std::stod(next()), 0.0, 1.0);
         else if (a == "--screenshot") o.screenshot = next();
         else if (a == "--list") o.list = true;
+        else if (a == "--selftest") o.selftest = true;
+        else if (a == "--trace") o.trace = true;
+        else if (a == "--seed") o.seed = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--help" || a == "-h") {
             usage(stdout);
             std::exit(0);
@@ -98,6 +105,7 @@ int main(int argc, char **argv) {
         usage(stderr);
         return 1;
     }
+    if (opt.selftest) return road::selfTest(opt.seed, 50.0);
     if (opt.list) {
         for (const engineType *t : engineTypes()) {
             std::printf("  %-12s %s\n", t->id, t->summary);
@@ -187,12 +195,14 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "%s\n", ex.what());
         return 1;
     }
-    // phase 1: a straight line from the origin along -z; the car is wherever the drivetrain's
-    // distance puts it
-    const dvec3 START = {0.0, 0.0, 0.0};
-    const float carYaw = 0.f;
+    // phase 2: the car rides the road's centre line, at s = sOffset + the drivetrain's distance
+    road rd(opt.seed);
+    const terrain::field &land = rd.terrainField();
+    double sOffset = 20.0;
+    auto carS = [&] { return sOffset + sim.drive.distance; };
+    rd.update(carS());
     chaseCamera cam;
-    cam.snap(carYaw);
+    cam.snap(static_cast<float>(rd.at(carS()).heading));
 
     sf::Clock clock, titleClock;
     double physAccum = 0.0;
@@ -228,10 +238,13 @@ int main(int argc, char **argv) {
                 case K::T: sim.drive.setAutomatic(!sim.drive.automatic, sim.rpm(), sim.time); break;
                 case K::Z: sim.drive.toggleMode(sim.time); break;
                 case K::I: sim.ignition = !sim.ignition; break;
-                case K::R:
+                case K::R: {  // the engine from cold, the car where it is
+                    double s = carS();
                     sim.reset(THETA0);
                     sim.ignition = true;
+                    sOffset = s - sim.drive.distance;
                     break;
+                }
                 case K::M:
                     if (audio) audio->muted = muted = !muted;
                     break;
@@ -275,6 +288,13 @@ int main(int argc, char **argv) {
         sim.drive.brake = held(K::S) || held(K::Down);
         sim.drive.clutchPedal = held(K::C);
 
+        // the road ahead, and its grade under the car (over the wheelbase) loading the engine
+        rd.update(carS());
+        {
+            const double half = car.wheelbase * 0.5;
+            sim.drive.grade = (rd.at(carS() + half).y - rd.at(carS() - half).y) / (2.0 * half);
+        }
+
         // the engine at its fixed 40 kHz step, each step one sound sample
         sf::Clock physClock;
         physAccum += dt;
@@ -289,12 +309,20 @@ int main(int argc, char **argv) {
         // draw
         const sf::Vector2u size = window.getSize();
         glViewport(0, 0, static_cast<GLsizei>(size.x), static_cast<GLsizei>(size.y));
-        const dvec3 carPos = START + dvec3{0.0, 0.0, -1.0} * sim.drive.distance;
+        const roadSample here = rd.at(carS());
+        const dvec3 carPos = {here.x, here.y, here.z};
+        const float carYaw = static_cast<float>(here.heading);
+        // pitch from the grade, bank from the land across the car (the road follows its cross-slope)
+        const float pitch = static_cast<float>(std::atan(sim.drive.grade));
+        const double cx = std::cos(here.heading), cz = -std::sin(here.heading), hw = car.track * 0.5;
+        const float bank = static_cast<float>(std::atan(
+            (land.height(here.x + cx * hw, here.z + cz * hw) - land.height(here.x - cx * hw, here.z - cz * hw)) / car.track));
         frameView view = cam.update(carPos, carYaw, sim.drive.v, static_cast<float>(dt),
-                                    static_cast<float>(size.x) / static_cast<float>(std::max(size.y, 1u)));
-        ren.begin(view);
+                                    static_cast<float>(size.x) / static_cast<float>(std::max(size.y, 1u)), land);
+        ren.begin(view, land);
+        for (const road::chunk &c : rd.meshes()) ren.drawRoad(c.mesh, translate(toFloat(c.anchor - view.origin)));
         const float roll = static_cast<float>(std::fmod(sim.drive.distance / sim.drive.P.wheelRadius, 2.0 * PI));
-        car.draw(ren, toFloat(carPos - view.origin), carYaw, roll);
+        car.draw(ren, toFloat(carPos - view.origin), carYaw, pitch, bank, roll);
         if (const char *err = gl::error()) std::fprintf(stderr, "frame %d: %s\n", frame, err);
         const bool lastFrame = opt.frames > 0 && frame + 1 >= opt.frames;
         if (lastFrame && !opt.screenshot.empty()) {
@@ -321,10 +349,18 @@ int main(int argc, char **argv) {
             physTime = frameTime = 0.0;
         }
 
+        if (opt.trace && std::floor(sim.time) > std::floor(sim.time - dt)) {
+            const roadSample h = rd.at(carS());
+            std::printf("t %5.1f s  s %7.0f m  %5.1f km/h  %5.0f rpm  gear %s  grade %+5.1f %%  pedal %.2f  radius %s\n",
+                        sim.time, carS(), sim.drive.v * 3.6, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.grade * 100.0,
+                        sim.pedal, std::fabs(h.k) > 1e-6 ? std::to_string(static_cast<int>(1.0 / h.k)).c_str() : "-");
+        }
+
         frame++;
         if (opt.frames > 0 && frame >= opt.frames) {
-            std::printf("drive: %d frames, %.1f s simulated, %.0f rpm, %s, %.1f km/h, %.0f m; frames avg %.1f ms, worst %.1f ms\n",
+            std::printf("drive: %d frames, %.1f s simulated, %.0f rpm, %s, %.1f km/h, %.0f m, grade %+.1f %%; frames avg %.1f ms, worst %.1f ms\n",
                         frame, sim.time, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.v * 3.6, sim.drive.distance,
+                        sim.drive.grade * 100.0,
                         frame > 10 ? 1000.0 * totalTime / (frame - 10) : 0.0, 1000.0 * worstFrame);
             window.close();
         }
