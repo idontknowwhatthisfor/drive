@@ -1,0 +1,14 @@
+# build output (make rebuilds it)
+/drive
+*.o
+*.dSYM/
+
+# recordings and screenshots from test runs
+*.wav
+/screenshots/
+
+# editors and macOS
+.DS_Store
+.vscode/
+.idea/
+*.swp
