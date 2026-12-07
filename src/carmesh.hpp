@@ -2,7 +2,7 @@
 // the small inline-4, a saloon, a front-engined coupe, a mid-engined supercar, an open-wheeler), and
 // four wheels that spin, steer and ride the ground on visual suspension. No external assets.
 //
-// Car space: x right, y up, -z forward, origin on the ground at the middle of the wheelbase.
+// Car space: x right, y up, -z forward, origin on the ground under the centre of mass.
 //
 // The body is lofted through a few cross-sections along its length: each a hexagon from the sills up
 // the sides to the belt line, then in to the roof (the cabin) or the bonnet and deck. Side faces above
@@ -24,6 +24,10 @@ struct carShape {
     float wheelbase = 2.63f, track = 1.55f, wheelRadius = 0.32f, wheelWidth = 0.24f;
     float frontShare = 0.55f;  // of the overhangs, the front's
     bool midEngine = false;
+    float driveFront = 0.f;  // share of the drive at the front wheels: 0 rear-, 1 front-, between all-wheel drive
+    float weightFront = 0.55f;  // share of the weight on the front wheels
+    float grip = 1.f;           // the tyres' grip relative to an ordinary road tyre
+    float downforce = 0.f;      // N per (m/s)^2
     vec3 paint = {0.55f, 0.06f, 0.04f};
     // cross-sections: where along the body (0 nose .. 1 tail), half-width (of width / 2), sill height
     // (m), belt and roof heights (of height), the cabin's or deck's half-width (of width / 2)
@@ -33,19 +37,28 @@ struct carShape {
     std::vector<station> stations;
     int screenBase = 2;  // the station at the windscreen's foot (for the bonnet camera)
 
-    float frontZ() const { return -wheelbase * 0.5f - (length - wheelbase) * frontShare; }
+    // car space has its origin under the centre of mass, cgZ behind the middle of the wheelbase
+    float cgZ() const { return wheelbase * (0.5f - weightFront); }
+    float frontZ() const { return -wheelbase * 0.5f - (length - wheelbase) * frontShare - cgZ(); }
     float zAt(float t) const { return frontZ() + t * length; }
 
     // where the engine sits, and the sound sources (car space, m)
     vec3 enginePos() const {
-        if (style == bodyStyle::openWheel) return {0.f, 0.32f, 0.55f};
-        if (midEngine) return {0.f, 0.48f, wheelbase * 0.5f - 0.85f};
-        return {0.f, 0.62f, -wheelbase * 0.5f + 0.15f};
+        if (style == bodyStyle::openWheel) return {0.f, 0.32f, 0.55f - cgZ()};
+        if (midEngine) return {0.f, 0.48f, wheelbase * 0.5f - 0.85f - cgZ()};
+        return {0.f, 0.62f, -wheelbase * 0.5f + 0.15f - cgZ()};
     }
     vec3 tailpipe() const {
         float zt = zAt(1.f);
         if (style == bodyStyle::openWheel) return {0.f, 0.48f, zt - 0.10f};
         return {0.25f, std::max(0.22f, stations.back().sill + 0.02f), zt + 0.02f};
+    }
+    // the headlamps (side 0 left, 1 right), where the body draws them
+    vec3 lampPos(int side) const {
+        const station &n = stations[1];
+        float yf = (n.belt * height + n.sill) * 0.5f + 0.095f;
+        if (style == bodyStyle::openWheel) yf = 0.45f;
+        return {(side ? 1.f : -1.f) * width * 0.5f * 0.70f, yf, zAt(0.f) - 0.05f};
     }
     // the bonnet camera: just above the bonnet at the windscreen's foot, on the centre line
     vec3 bonnetEye() const {
@@ -66,6 +79,9 @@ inline carShape shapeFor(const engineType &t, const drivetrainParams &d) {
     else if (is("ca2006")) c.style = bodyStyle::openWheel;
     else c.style = d.cdA > 1.0 ? bodyStyle::openWheel : d.cdA < 0.62 ? bodyStyle::supercar : bodyStyle::saloon;
     c.wheelRadius = static_cast<float>(d.wheelRadius);
+    // which wheels it drives: the small hatchback the front, the quattro and the RB26 (all-wheel drive
+    // that favours the rear) all four, everything else the rear
+    c.driveFront = is("inline4") ? 1.f : is("rs3") ? 0.5f : is("rb26") ? 0.35f : 0.f;
 
     switch (c.style) {
     case bodyStyle::hatch:
@@ -112,6 +128,13 @@ inline carShape shapeFor(const engineType &t, const drivetrainParams &d) {
         c.paint = {0.85f, 0.85f, 0.88f};
         break;
     }
+    // weight distribution and tyres: front-engined cars nose-heavy, mid-engined ones tail-heavy; the
+    // sports cars on stickier tyres, the open-wheeler on slicks
+    c.weightFront = c.midEngine ? 0.42f : c.style == bodyStyle::hatch ? 0.61f : c.style == bodyStyle::saloon ? 0.58f : 0.53f;
+    c.grip = c.style == bodyStyle::openWheel ? 1.45f : c.style == bodyStyle::supercar ? 1.15f : c.style == bodyStyle::coupe ? 1.08f
+             : c.style == bodyStyle::hatch ? 0.95f : 1.f;
+    // downforce: the open-wheeler's wings carry about twice its weight at 250 km/h, the supercars a little
+    c.downforce = c.style == bodyStyle::openWheel ? 2.6f : c.style == bodyStyle::supercar ? 0.25f : 0.f;
     // the tyres stand a little proud of the body (it has no wheel arches to show them in); the
     // open-wheeler's stand clear of it
     c.track = c.style == bodyStyle::openWheel ? 1.50f : c.width - 0.6f * c.wheelWidth;
@@ -133,17 +156,19 @@ public:
     // place: the body's model matrix (render-relative); wheels: each wheel's centre (render-relative,
     // front left, front right, rear left, rear right) and the matrix that orients it (yaw and the
     // ground's bank); roll: the wheels' spin angle; steer: the front wheels' angle (rad, > 0 left)
-    void draw(worldRenderer &ren, const mat4 &place, const vec3 (&wheelAt)[4], const mat4 &wheelTurn, float roll, float steer) const {
+    // rollFront, rollRear: the axles' spin angles (a driven axle spins with its own speed when it slips)
+    void draw(worldRenderer &ren, const mat4 &place, const vec3 (&wheelAt)[4], const mat4 &wheelTurn, float rollFront, float rollRear,
+              float steer) const {
         ren.drawMesh(body, place);
         for (int k = 0; k < 4; k++) {
             mat4 turn = k < 2 ? rotateY(steer) : identity();
-            ren.drawMesh(wheel, translate(wheelAt[k]) * wheelTurn * turn * rotateX(-roll));
+            ren.drawMesh(wheel, translate(wheelAt[k]) * wheelTurn * turn * rotateX(-(k < 2 ? rollFront : rollRear)));
         }
     }
 
     // the wheels' centres in car space at rest
     vec3 wheelMount(int k) const {
-        float x = shape.track * 0.5f * (k % 2 ? 1.f : -1.f), z = shape.wheelbase * 0.5f * (k < 2 ? -1.f : 1.f);
+        float x = shape.track * 0.5f * (k % 2 ? 1.f : -1.f), z = shape.wheelbase * 0.5f * (k < 2 ? -1.f : 1.f) - shape.cgZ();
         return {x, shape.wheelRadius, z};
     }
 
@@ -153,7 +178,8 @@ private:
     void buildBody(meshData &m) {
         const carShape &c = shape;
         const vec3 paint = c.paint, glass = {0.03f, 0.045f, 0.06f}, dark = {0.025f, 0.025f, 0.028f};
-        const vec3 lamp = {0.95f, 0.92f, 0.80f}, tail = {0.55f, 0.02f, 0.02f};
+        // lamps: past 1 in every channel, so the shader lets them shine (their colour is the part past 1)
+        const vec3 lamp = {1.95f, 1.92f, 1.80f}, tail = {1.55f, 1.02f, 1.02f};
         const bool open = c.style == bodyStyle::openWheel;
         const float hw = c.width * 0.5f;
         // a section's six corners, left sill round over the top to the right sill

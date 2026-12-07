@@ -1,6 +1,12 @@
-// the world renderer: per-frame view, one shared atmosphere (sun, ambient, sky, fog), and the passes that
-// use it: sky, ground, scenery, lit meshes. Colours are linear; each fragment shader converts to sRGB
-// at the end.
+// the world renderer: per-frame view, one shared atmosphere (sun, ambient, sky, fog, the car's lamps),
+// and the passes that use it: a shadow map of the sun, sky, ground, scenery, lit meshes. Colours are
+// linear; each fragment shader converts to sRGB at the end.
+//
+// Shadows: one map of what is near the camera seen from the sun (an orthographic box SHADOW_HALF m
+// either way, centred a little ahead of the camera and moved in whole texels so its edges do not
+// crawl), with the trees and rocks and the posts in it (the car has a simple box of its own,
+// drawGroundBox); everything lit reads it with a 4-tap
+// filtered comparison.
 //
 // The ground is the land eased to the road (road.hpp's corridor). The GPU cannot search the road for
 // the closest point, so the road's level and the distance from it are drawn from above into a
@@ -23,6 +29,12 @@ struct atmosphere {
     vec3 zenith = {0.11f, 0.24f, 0.54f};
     vec3 horizon = {0.62f, 0.66f, 0.70f};
     float fogDensity = 1.f / 900.f;  // exp2 fog: ~1/e at 900 m
+    float night = 0.f;               // 0 .. 1: stars, and the lamps' own glow
+    // the car's headlamps (render-relative), pointing along lampDir; lampPower 0: off
+    vec3 lampPos[2] = {{0, 0, 0}, {0, 0, 0}};
+    vec3 lampDir = {0.f, 0.f, -1.f};
+    float lampPower = 0.f;
+    float glow = 0.3f;               // how bright lamps' own colours shine (more at night)
 };
 
 // what one frame is seen from. Positions here are render-relative: world minus `origin`
@@ -36,10 +48,32 @@ struct frameView {
 
 namespace shaders {
 
-// sky colour along a direction, sRGB conversion, fog: shared by every fragment shader
+// sky colour along a direction, light, shadow, sRGB conversion, fog: shared by every fragment shader
 inline const char *ATMOS = R"(
 uniform vec3 uSunDir, uSunColour, uSkyAmbient, uGroundAmbient, uZenith, uHorizon, uEye;
-uniform float uFogDensity;
+uniform float uFogDensity, uNight, uGlow;
+uniform vec3 uLampPos[2];
+uniform vec3 uLampDir;
+uniform float uLampPower;
+uniform sampler2DShadow uShadow;
+uniform mat4 uShadowMat;  // render-relative -> the shadow map's [0, 1] box
+uniform float uShadowOn;
+// how much of the sun reaches p (normal n): 1 lit .. 0 in shadow
+float sunShadow(vec3 p, vec3 n) {
+    if (uShadowOn < 0.5) return 1.0;
+    vec4 s = uShadowMat * vec4(p + n * 0.06, 1.0);
+    vec3 q = s.xyz / s.w;
+    if (q.x <= 0.0 || q.x >= 1.0 || q.y <= 0.0 || q.y >= 1.0 || q.z >= 1.0) return 1.0;
+    vec2 t = vec2(1.0) / vec2(textureSize(uShadow, 0));
+    float sum = 0.0;
+    sum += texture(uShadow, vec3(q.xy + vec2(-0.7, -0.7) * t, q.z - 0.0006));
+    sum += texture(uShadow, vec3(q.xy + vec2(0.7, -0.7) * t, q.z - 0.0006));
+    sum += texture(uShadow, vec3(q.xy + vec2(-0.7, 0.7) * t, q.z - 0.0006));
+    sum += texture(uShadow, vec3(q.xy + vec2(0.7, 0.7) * t, q.z - 0.0006));
+    // fade out towards the map's edges, so its end is not a line
+    vec2 e = min(q.xy, 1.0 - q.xy);
+    return mix(1.0, sum * 0.25, smoothstep(0.0, 0.08, min(e.x, e.y)));
+}
 vec3 skyColour(vec3 d) {
     float h = clamp(d.y, 0.0, 1.0);
     vec3 c = mix(uHorizon, uZenith, pow(h, 0.55));
@@ -47,10 +81,21 @@ vec3 skyColour(vec3 d) {
     c += uSunColour * (0.30 * pow(s, 8.0) + 6.0 * pow(s, 900.0));  // glow and disc
     return c;
 }
-vec3 lit(vec3 albedo, vec3 n) {
+vec3 lit(vec3 albedo, vec3 n, vec3 p) {
     float sun = max(dot(n, uSunDir), 0.0);
-    vec3 amb = mix(uGroundAmbient, uSkyAmbient, n.y * 0.5 + 0.5);
-    return albedo * (uSunColour * sun + amb);
+    if (sun > 0.0) sun *= sunShadow(p, n);
+    vec3 light = uSunColour * sun + mix(uGroundAmbient, uSkyAmbient, n.y * 0.5 + 0.5);
+    // the headlamps: two cones, brightest along the axis, falling off with distance
+    if (uLampPower > 0.0) {
+        for (int i = 0; i < 2; i++) {
+            vec3 L = uLampPos[i] - p;
+            float d = length(L);
+            vec3 l = L / max(d, 1e-3);
+            float cone = smoothstep(0.88, 0.975, dot(-l, uLampDir));
+            light += vec3(1.0, 0.94, 0.82) * uLampPower * cone * max(dot(n, l), 0.0) / (1.0 + d * d * 0.0035);
+        }
+    }
+    return albedo * light;
 }
 vec3 fogged(vec3 c, vec3 worldPos) {
     vec3 d = worldPos - uEye;
@@ -76,11 +121,16 @@ void main() {
     gl_Position = uViewProj * w;
 })";
 
+// a colour past 1 in every channel is a lamp: the part past 1 is its colour, lit as usual and also
+// shining by itself (uGlow, more at night)
 inline const char *MESH_FS_MAIN = R"(
 in vec3 vPos, vNormal, vColour;
 out vec4 colour;
 void main() {
-    vec3 c = lit(vColour, normalize(vNormal));
+    bool lamp = min(vColour.r, min(vColour.g, vColour.b)) > 1.0;
+    vec3 albedo = lamp ? vColour - 1.0 : vColour;
+    vec3 c = lit(albedo, normalize(vNormal), vPos);
+    if (lamp) c += albedo * uGlow;
     colour = vec4(toSrgb(fogged(c, vPos)), 1.0);
 })";
 
@@ -166,7 +216,7 @@ void main() {
     c = mix(c, mix(earth, rock, smoothstep(0.4, 0.7, n)), smoothstep(0.06, 0.12, slope));
     float verge = 1.0 - smoothstep(VERGE - 1.5, VERGE + 1.0, vRoad);
     c = mix(c, vec3(0.15, 0.23, 0.07) * (0.9 + 0.2 * n), verge * 0.75);
-    colour = vec4(toSrgb(fogged(lit(c, n3), vPos)), 1.0);
+    colour = vec4(toSrgb(fogged(lit(c, n3, vPos), vPos)), 1.0);
 })";
 }
 
@@ -180,12 +230,24 @@ void main() {
     gl_Position = vec4(p, 1.0, 1.0);
 })";
 
+// the sky, and at night stars: a sparse hash over directions, fading in towards the zenith
 inline const char *SKY_FS_MAIN = R"(
 in vec3 vDir;
 out vec4 colour;
+float starHash(vec3 c) { return fract(sin(dot(c, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
 void main() {
     vec3 d = normalize(vDir);
-    colour = vec4(toSrgb(skyColour(vec3(d.x, max(d.y, 0.0), d.z))), 1.0);
+    vec3 c = skyColour(vec3(d.x, max(d.y, 0.0), d.z));
+    if (uNight > 0.0 && d.y > 0.02) {
+        vec3 cell = floor(d * 420.0);
+        float h = starHash(cell);
+        if (h > 0.9975) {
+            vec3 centre = (cell + 0.5) / 420.0;
+            float b = smoothstep(0.0022, 0.0, length(d - normalize(centre)));
+            c += vec3(0.9, 0.92, 1.0) * b * (h - 0.9975) / 0.0025 * uNight * smoothstep(0.02, 0.25, d.y) * 1.4;
+        }
+    }
+    colour = vec4(toSrgb(c), 1.0);
 })";
 
 inline std::string fragment(const std::string &body) { return std::string("#version 330 core\n") + ATMOS + body; }
@@ -259,7 +321,29 @@ public:
         groundProg = gl::program(shaders::groundVs().c_str(), shaders::fragment(shaders::groundFsMain()).c_str(), "ground");
         skyProg = gl::program(shaders::SKY_VS, shaders::fragment(shaders::SKY_FS_MAIN).c_str(), "sky");
         corridorProg = gl::program(shaders::CORRIDOR_VS, shaders::CORRIDOR_FS, "corridor");
+        boxProg = gl::program(R"(#version 330 core
+layout(location = 0) in vec3 aPos;
+uniform mat4 uViewProj;
+void main() { gl_Position = uViewProj * vec4(aPos, 1.0); })", R"(#version 330 core
+uniform float uAlpha;
+out vec4 colour;
+void main() { colour = vec4(0.0, 0.0, 0.0, uAlpha); })", "ground box");
+        glGenVertexArrays(1, &boxVao);
+        glGenBuffers(1, &boxVbo);
+        glBindVertexArray(boxVao);
+        glBindBuffer(GL_ARRAY_BUFFER, boxVbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        glBindVertexArray(0);
         sceneryProg = gl::program(shaders::sceneryVs().c_str(), shaders::fragment(shaders::MESH_FS_MAIN).c_str(), "scenery");
+        // the samplers' units, fixed: the corridor map on 0, the shadow map on 1 (a depth sampler and a
+        // colour one must never share a unit, even before the first frame sets them)
+        for (GLuint p : {meshProg, groundProg, skyProg, sceneryProg}) {
+            glUseProgram(p);
+            glUniform1i(glGetUniformLocation(p, "uCorridor"), 0);
+            glUniform1i(glGetUniformLocation(p, "uShadow"), 1);
+        }
+        glUseProgram(0);
         conifer.upload(scenery::conifer());
         coniferFar.upload(scenery::coniferFar());
         broadleaf.upload(scenery::broadleaf());
@@ -288,6 +372,33 @@ public:
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glGenVertexArrays(1, &emptyVao);  // the sky's full-screen triangle has no attributes, but core needs a VAO
 
+        // the shadow map: depth only, compared in the lookup (filtered: 2 x 2 hardware PCF per tap)
+        glGenTextures(1, &shadowTex);
+        glBindTexture(GL_TEXTURE_2D, shadowTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SHADOW_RES, SHADOW_RES, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+        // a 1 x 1 stand-in for the shadow sampler while the real map is being drawn into
+        glGenTextures(1, &dummyShadowTex);
+        glBindTexture(GL_TEXTURE_2D, dummyShadowTex);
+        const float one = 1.f;
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 1, 1, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &one);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glGenFramebuffers(1, &shadowFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadowTex, 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            throw std::runtime_error("the shadow map's framebuffer is incomplete");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
         // the ground grid: (2 GRID_N + 1)^2 vertices, about 1.5 m apart under the camera and spreading
         // to ~90 m at GROUND_HALF (offset(i) = 1.5 i + c i^3). Flat here; the shader lifts each vertex
         meshData g;
@@ -313,18 +424,88 @@ public:
         glFrontFace(GL_CCW);
     }
     ~worldRenderer() {
-        for (GLuint p : {meshProg, groundProg, skyProg, corridorProg, sceneryProg})
+        if (boxVbo) glDeleteBuffers(1, &boxVbo);
+        if (boxVao) glDeleteVertexArrays(1, &boxVao);
+        for (GLuint p : {meshProg, groundProg, skyProg, corridorProg, sceneryProg, boxProg})
             if (p) glDeleteProgram(p);
         if (emptyVao) glDeleteVertexArrays(1, &emptyVao);
         if (corridorFbo) glDeleteFramebuffers(1, &corridorFbo);
         if (corridorDepth) glDeleteRenderbuffers(1, &corridorDepth);
         if (corridorTex) glDeleteTextures(1, &corridorTex);
+        if (shadowFbo) glDeleteFramebuffers(1, &shadowFbo);
+        if (shadowTex) glDeleteTextures(1, &shadowTex);
+        if (dummyShadowTex) glDeleteTextures(1, &dummyShadowTex);
+    }
+
+    bool shadows = true;  // the sun's shadows (when it is up)
+
+    // the shadow pass, before begin(): when the sun is up, draws the scenery near the camera into the
+    // shadow map and returns true; the caller then draws its own casters with drawMesh (the car, the
+    // road's posts) and calls endShadows(). Returns false (nothing to draw) at night or with shadows off
+    bool beginShadows(const frameView &v, const road &rd) {
+        view = v;
+        shadowOn = false;
+        if (!shadows || air.sunDir.y < 0.02f || std::max({air.sunColour.x, air.sunColour.y, air.sunColour.z}) < 0.01f) return false;
+        const terrain::field &land = rd.terrainField();
+        updateCorridor(rd, v);
+        updateScenery(land, v);
+        // the box: centred ahead of the camera on the ground plane, seen down the sun's direction
+        vec3 flat = normalize(vec3{v.forward.x, 0.f, v.forward.z});
+        vec3 centre = v.eye + flat * static_cast<float>(SHADOW_HALF * 0.6);
+        centre.y = v.eye.y - 2.f;
+        vec3 sun = normalize(air.sunDir);
+        vec3 side = normalize(cross(sun, vec3{0.f, 1.f, 0.f}));
+        vec3 upL = cross(side, sun);
+        // whole texels in the light's plane, so the edges do not crawl as the camera moves; measured
+        // in world coordinates (origin + render-relative) so it also holds when the origin jumps
+        const double texel = 2.0 * SHADOW_HALF / SHADOW_RES;
+        dvec3 cw = v.origin + dvec3{centre.x, centre.y, centre.z};
+        double a = cw.x * side.x + cw.y * side.y + cw.z * side.z, b = cw.x * upL.x + cw.y * upL.y + cw.z * upL.z;
+        double da = std::floor(a / texel) * texel - a, db = std::floor(b / texel) * texel - b;
+        centre = centre + side * static_cast<float>(da) + upL * static_cast<float>(db);
+        mat4 lightView = lookAt(centre + sun * 400.f, centre, upL);
+        const float h = static_cast<float>(SHADOW_HALF), n = 1.f, f = 900.f;
+        mat4 ortho = identity();
+        ortho.at(0, 0) = 1.f / h;
+        ortho.at(1, 1) = 1.f / h;
+        ortho.at(2, 2) = -2.f / (f - n);
+        ortho.at(2, 3) = -(f + n) / (f - n);
+        lightViewProj = ortho * lightView;
+        mat4 bias = identity();
+        for (int k = 0; k < 3; k++) {
+            bias.at(k, k) = 0.5f;
+            bias.at(k, 3) = 0.5f;
+        }
+        shadowMat = bias * lightViewProj;
+
+        glGetIntegerv(GL_VIEWPORT, savedViewport);
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+        glViewport(0, 0, SHADOW_RES, SHADOW_RES);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glCullFace(GL_FRONT);  // the back faces cast: no acne on the lit side (and the flat road casts nothing)
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.5f, 3.f);
+        inShadowPass = true;
+        view.viewProj = lightViewProj;
+        drawSceneryPass(land, true);
+        glUseProgram(meshProg);
+        setAtmosphere(meshProg);
+        return true;
+    }
+    void endShadows() {
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glCullFace(GL_BACK);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
+        inShadowPass = false;
+        shadowOn = true;
     }
 
     // start a frame: the corridor map if the road or the camera moved it, then clear, sky, ground and
     // scenery. The caller then draws meshes with drawMesh, the road with drawRoad
     void begin(const frameView &v, const road &rd) {
         view = v;
+        inShadowPass = false;
         const terrain::field &land = rd.terrainField();
         updateCorridor(rd, v);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -364,29 +545,7 @@ public:
         ground.draw();
 
         // scenery over the land around the camera
-        glUseProgram(sceneryProg);
-        setAtmosphere(sceneryProg);
-        setGround(sceneryProg, land);
-        setMatrices(sceneryProg, identity());
-        updateScenery(land, v);
-        glUniform2f(glGetUniformLocation(sceneryProg, "uInstanceOrigin"), static_cast<float>(sceneryCentre.x - v.origin.x),
-                    static_cast<float>(sceneryCentre.z - v.origin.z));
-        const struct {
-            const gpuMesh &mesh;
-            double from, to, far, clear;
-        } kinds[] = {
-            {conifer, 0.0, TREE_LOD, TREE_FAR, road::FLAT + 4.0},
-            {coniferFar, TREE_LOD, TREE_FAR, TREE_FAR, road::FLAT + 4.0},
-            {broadleaf, 0.0, TREE_LOD, TREE_FAR, road::FLAT + 4.0},
-            {broadleafFar, TREE_LOD, TREE_FAR, TREE_FAR, road::FLAT + 4.0},
-            {rocks, 0.0, ROCK_FAR, ROCK_FAR, road::FLAT + 1.0},
-        };
-        for (const auto &k : kinds) {
-            glUniform2f(glGetUniformLocation(sceneryProg, "uRange"), static_cast<float>(k.from), static_cast<float>(k.to));
-            glUniform1f(glGetUniformLocation(sceneryProg, "uFar"), static_cast<float>(k.far));
-            glUniform1f(glGetUniformLocation(sceneryProg, "uClear"), static_cast<float>(k.clear));
-            k.mesh.drawInstanced();
-        }
+        drawSceneryPass(land, false);
 
         glUseProgram(meshProg);
         setAtmosphere(meshProg);
@@ -407,6 +566,33 @@ public:
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
 
+    // a flat dark box on the ground (the car's shadow): four corners, render-relative, in order round
+    // it, darkening what is under it by `alpha` (blended, no depth writes, pulled forward past the road)
+    void drawGroundBox(const vec3 (&corner)[4], float alpha) {
+        if (alpha <= 0.f) return;
+        const float v[] = {corner[0].x, corner[0].y, corner[0].z, corner[1].x, corner[1].y, corner[1].z, corner[2].x, corner[2].y, corner[2].z,
+                           corner[0].x, corner[0].y, corner[0].z, corner[2].x, corner[2].y, corner[2].z, corner[3].x, corner[3].y, corner[3].z};
+        glUseProgram(boxProg);
+        glUniformMatrix4fv(glGetUniformLocation(boxProg, "uViewProj"), 1, GL_FALSE, view.viewProj.m.data());
+        glUniform1f(glGetUniformLocation(boxProg, "uAlpha"), alpha);
+        glBindVertexArray(boxVao);
+        glBindBuffer(GL_ARRAY_BUFFER, boxVbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STREAM_DRAW);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-2.f, -8.f);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        glEnable(GL_CULL_FACE);
+        glBindVertexArray(0);
+        glUseProgram(meshProg);
+    }
+
     static constexpr int GRID_N = 128;                // ground grid: 2 GRID_N + 1 vertices a side
     static constexpr double GRID_SNAP = 32.0;         // m: the grid follows the camera in these steps
     static constexpr float GROUND_HALF = 4000.f;      // m: fog hides it long before the edge
@@ -418,10 +604,45 @@ public:
     static constexpr double TREE_FAR = 1300.0, ROCK_FAR = 700.0;  // m: scenery is drawn this far
     static constexpr double TREE_LOD = 250.0;         // m: trees are simpler beyond this
     static constexpr double SCENERY_SNAP = 128.0;     // m: where it stands is worked out again in these steps
+    static constexpr int SHADOW_RES = 2048;           // the shadow map's texels a side
+    static constexpr double SHADOW_HALF = 75.0;       // m: it covers this far either way (7 cm texels)
 
 private:
+    GLuint boxProg = 0, boxVao = 0, boxVbo = 0;
     GLuint meshProg = 0, groundProg = 0, skyProg = 0, corridorProg = 0, sceneryProg = 0, emptyVao = 0;
-    GLuint corridorTex = 0, corridorDepth = 0, corridorFbo = 0;
+    GLuint corridorTex = 0, corridorDepth = 0, corridorFbo = 0, shadowTex = 0, shadowFbo = 0, dummyShadowTex = 0;
+    mat4 lightViewProj = identity(), shadowMat = identity();
+    bool inShadowPass = false, shadowOn = false;
+    GLint savedViewport[4] = {0, 0, 1, 1};
+
+    // the scenery, instanced; into the shadow map only what is near (the map's reach) and in full detail
+    void drawSceneryPass(const terrain::field &land, bool shadow) {
+        glUseProgram(sceneryProg);
+        setAtmosphere(sceneryProg);
+        setGround(sceneryProg, land);
+        setMatrices(sceneryProg, identity());
+        updateScenery(land, view);
+        glUniform2f(glGetUniformLocation(sceneryProg, "uInstanceOrigin"), static_cast<float>(sceneryCentre.x - view.origin.x),
+                    static_cast<float>(sceneryCentre.z - view.origin.z));
+        const double reach = shadow ? SHADOW_HALF * 2.2 : 1e9;
+        const struct {
+            const gpuMesh &mesh;
+            double from, to, far, clear;
+        } kinds[] = {
+            {conifer, 0.0, TREE_LOD, TREE_FAR, road::FLAT + 4.0},
+            {coniferFar, TREE_LOD, TREE_FAR, TREE_FAR, road::FLAT + 4.0},
+            {broadleaf, 0.0, TREE_LOD, TREE_FAR, road::FLAT + 4.0},
+            {broadleafFar, TREE_LOD, TREE_FAR, TREE_FAR, road::FLAT + 4.0},
+            {rocks, 0.0, ROCK_FAR, ROCK_FAR, road::FLAT + 1.0},
+        };
+        for (const auto &k : kinds) {
+            if (k.from >= reach) continue;
+            glUniform2f(glGetUniformLocation(sceneryProg, "uRange"), static_cast<float>(k.from), static_cast<float>(std::min(k.to, reach)));
+            glUniform1f(glGetUniformLocation(sceneryProg, "uFar"), static_cast<float>(k.far));
+            glUniform1f(glGetUniformLocation(sceneryProg, "uClear"), static_cast<float>(k.clear));
+            k.mesh.drawInstanced();
+        }
+    }
     gpuMesh ground, conifer, coniferFar, broadleaf, broadleafFar, rocks, corridorStrip;
     frameView view;
     dvec3 corridorCorner;      // world position of the map's corner (x, z)
@@ -521,5 +742,17 @@ private:
         v3("uHorizon", air.horizon);
         v3("uEye", view.eye);
         glUniform1f(glGetUniformLocation(p, "uFogDensity"), air.fogDensity);
+        glUniform1f(glGetUniformLocation(p, "uNight"), air.night);
+        glUniform1f(glGetUniformLocation(p, "uGlow"), air.glow);
+        glUniform3fv(glGetUniformLocation(p, "uLampPos"), 2, &air.lampPos[0].x);
+        v3("uLampDir", air.lampDir);
+        glUniform1f(glGetUniformLocation(p, "uLampPower"), air.lampPower);
+        // the shadow map on unit 1 (not while drawing into it)
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, inShadowPass ? dummyShadowTex : shadowTex);
+        glUniform1i(glGetUniformLocation(p, "uShadow"), 1);
+        glUniformMatrix4fv(glGetUniformLocation(p, "uShadowMat"), 1, GL_FALSE, shadowMat.m.data());
+        glUniform1f(glGetUniformLocation(p, "uShadowOn"), shadowOn && !inShadowPass ? 1.f : 0.f);
+        glActiveTexture(GL_TEXTURE0);
     }
 };

@@ -1,8 +1,10 @@
 // drive: an endless procedural driving game on engine_sim's engine, drivetrain and sound.
-// Phase 5: a car with a body to suit its engine is driven along an endless generated road through
-// rolling land, woods and fields: engine_sim's drivetrain gives its speed, the chassis (src/car.hpp)
-// its heading, sideslip and grip, and the road and land under it load the engine. Three cameras, the
-// engine heard in stereo from where the camera is, and a HUD. See PLAN.md.
+// A car with a body to suit its engine is driven along an endless generated road through rolling
+// land, woods and fields: engine_sim's drivetrain gives its speed and the driven wheels' (they can
+// spin), the chassis (src/car.hpp) its heading, sideslip and the tyres' shared grip, and the road and
+// land under it load the engine. Three cameras, the engine, tyres and wind heard in stereo from where
+// the camera is, a HUD, the time of day with the sun's shadows and the lamps at night, an engine
+// picker, and settings kept between runs. See PLAN.md.
 
 // GL first: see src/gl.hpp
 #include "src/gl.hpp"
@@ -25,6 +27,9 @@
 #include "src/camera.hpp"
 #include "src/carmesh.hpp"
 #include "src/hud.hpp"
+#include "src/tyresound.hpp"
+#include "src/sky.hpp"
+#include "src/settings.hpp"
 #include "src/road.hpp"
 #include "src/car.hpp"
 
@@ -56,24 +61,62 @@ struct options {
     int camera = 0;            // cameraRig::mode to start in
     int soundMode = 1;         // 0 mono, 1 stereo (from where the camera is), 2 muted
     bool hud = true;
+    bool tc = true;            // traction control
+    double hour = 10.0;        // the time of day to start at
+    double dayMinutes = 24.0;  // real minutes for a whole day (0: the clock stands still)
+    bool shadows = true;
+    double volume = 1.0;       // the master volume, 0 .. 2
+    bool noSettings = false;   // neither read nor write the settings file
+    std::string then;          // scripted runs: change to this engine (id[:variant]) halfway through
+    bool menu = false;         // scripted runs: open the engine picker
+    bool reverse = false;      // scripted runs: select reverse at the start
 };
 
 const char *SOUND_MODES[] = {"mono", "stereo", "muted"};
 
 void usage(std::FILE *out) {
-    std::fprintf(out,
+    std::fputs(std::string(
                  "usage: drive [--engine-type id] [--variant name] [--engine-sim dir] [--mute] [--start] [--frames n]\n             [--throttle 0..1] [--screenshot file.png] [--seed n] [--trace] [--trace-period s]\n             [--autosteer] [--steer -1..1] [--camera chase|bonnet|orbit]\n"
                  "             [--units metric|imperial] [--sound mono|stereo] [--no-hud]\n"
+                 "             [--no-tc] [--time hh:mm] [--day-minutes m] [--no-shadows] [--no-settings]\n"
+                 "             [--then id[:variant]] [--menu] [--reverse]   (scripted: change engine halfway, show the picker, R)\n"
                  "       drive --list | --selftest [--seed n]\n"
                  "keys:  W throttle   S brake   A/D steer (or the arrows)   Space starter\n"
                  "       C clutch   E/Q gear up/down   T automatic/manual   Z sport (auto) or NORMAL/DCT (manual)\n"
                  "       P autosteer   R back on the road   Backspace restart the engine   I ignition\n"
                  "       V camera (orbit: drag with the mouse, wheel to zoom)   M sound: stereo, muted, mono\n"
-                 "       U km/h or mph   H HUD   K leveller   O speaker voicing   Esc quit\n");
+                 "       U km/h or mph   H HUD   K leveller   O speaker voicing   X traction control\n"
+                 "       N an hour later (Shift+N earlier)   G shadows   - and = volume   Tab engines   Esc quit\n"
+                 "settings: kept in " + settings::path() + " (not for --frames runs)\n").c_str(), out);
 }
 
-options parseArgs(int argc, char **argv) {
+// the settings file's values over the defaults (the command line goes over both)
+options fromSettings(const std::map<std::string, std::string> &kv) {
     options o;
+    auto get = [&](const char *k, auto apply) {
+        auto it = kv.find(k);
+        if (it == kv.end()) return;
+        try {
+            apply(it->second);
+        } catch (const std::exception &) {
+            std::fprintf(stderr, "drive: ignoring the setting %s = %s\n", k, it->second.c_str());
+        }
+    };
+    get("engine", [&](const std::string &v) { o.engineType = v; });
+    get("variant", [&](const std::string &v) { o.variant = v; });
+    get("units", [&](const std::string &v) { o.imperial = v == "imperial"; });
+    get("camera", [&](const std::string &v) { o.camera = v == "bonnet" ? 1 : v == "orbit" ? 2 : 0; });
+    get("sound", [&](const std::string &v) { o.soundMode = v == "mono" ? 0 : v == "muted" ? 2 : 1; });
+    get("hud", [&](const std::string &v) { o.hud = v != "off"; });
+    get("traction-control", [&](const std::string &v) { o.tc = v != "off"; });
+    get("shadows", [&](const std::string &v) { o.shadows = v != "off"; });
+    get("volume", [&](const std::string &v) { o.volume = std::clamp(std::stod(v), 0.0, 2.0); });
+    get("time", [&](const std::string &v) { o.hour = std::fmod(std::fmod(std::stod(v), 24.0) + 24.0, 24.0); });
+    get("day-minutes", [&](const std::string &v) { o.dayMinutes = std::max(0.0, std::stod(v)); });
+    return o;
+}
+
+options parseArgs(int argc, char **argv, options o = {}) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -111,6 +154,18 @@ options parseArgs(int argc, char **argv) {
             if (m != "mono" && m != "stereo") throw std::runtime_error("--sound is mono or stereo");
             o.soundMode = m == "mono" ? 0 : 1;
         } else if (a == "--no-hud") o.hud = false;
+        else if (a == "--no-tc") o.tc = false;
+        else if (a == "--time") {
+            std::string t = next();
+            auto colon = t.find(':');
+            o.hour = std::stod(t.substr(0, colon)) + (colon == std::string::npos ? 0.0 : std::stod(t.substr(colon + 1)) / 60.0);
+            o.hour = std::fmod(std::fmod(o.hour, 24.0) + 24.0, 24.0);
+        } else if (a == "--day-minutes") o.dayMinutes = std::max(0.0, std::stod(next()));
+        else if (a == "--no-shadows") o.shadows = false;
+        else if (a == "--no-settings") o.noSettings = true;
+        else if (a == "--then") o.then = next();
+        else if (a == "--menu") o.menu = true;
+        else if (a == "--reverse") o.reverse = true;
         else if (a == "--help" || a == "-h") {
             usage(stdout);
             std::exit(0);
@@ -132,15 +187,19 @@ std::string gearName(const drivetrain &d) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);  // lines out as they come, even into a pipe
     options opt;
     try {
         opt = parseArgs(argc, argv);
+        // a game run: the settings file under the command line
+        if (opt.frames == 0 && !opt.selftest && !opt.list && !opt.noSettings) opt = parseArgs(argc, argv, fromSettings(settings::load(settings::path())));
     } catch (const std::exception &ex) {
         std::fprintf(stderr, "%s\n", ex.what());
         usage(stderr);
         return 1;
     }
     if (opt.selftest) return road::selfTest(opt.seed, 50.0);
+    const bool keepSettings = opt.frames == 0 && !opt.noSettings;
     if (opt.list) {
         for (const engineType *t : engineTypes()) {
             std::printf("  %-12s %s\n", t->id, t->summary);
@@ -149,68 +208,96 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // the engine: type, variant, mesh, simulation
-    const engineType *typePtr = findEngineType(opt.engineType);
-    if (!typePtr) {
-        std::fprintf(stderr, "unknown engine type \"%s\" (drive --list)\n", opt.engineType.c_str());
-        return 1;
-    }
-    if (!opt.variant.empty()) {
-        const engineType *v = findVariant(*typePtr, opt.variant);
-        if (!v) {
-            std::fprintf(stderr, "the %s has no version \"%s\" (drive --list)\n", typePtr->name, opt.variant.c_str());
-            return 1;
-        }
-        typePtr = v;
-    }
-    const engineType &type = *typePtr;
-    if (type.bike) {
-        std::fprintf(stderr, "%s: bikes come in a later phase; pick a car engine (drive --list)\n", type.name);
-        return 1;
-    }
-
+    // the engine: type, variant, mesh, simulation, its car's body, and its sound placed in the car.
+    // setupEngine does it all, at the start and again when the picker (Tab) changes engine
+    const engineType *type = nullptr;
+    std::string typeId, variantName;  // what is running, as the settings name it
     engineModel eng;
-    try {
-        validateDrivetrain(type.drive());
-        eng = loadEngine(opt.engineSimDir + "/" + type.meshFile);
-    } catch (const std::exception &ex) {
-        std::fprintf(stderr, "%s: %s\n(build engine_sim's meshes: make -C %s)\n", type.name, ex.what(), opt.engineSimDir.c_str());
-        return 1;
-    }
-    const double THETA0 = eng.cyls[0].theta0;
     engineSim sim;
-    setupSim(sim, eng, type, THETA0);
-    applyCalibrationEnv(sim.P);
-    sim.P.turbo.bov = true;  // engine_sim's default (--bov yes)
-
-    // the car's body, from the engine it carries
-    const carShape shape = shapeFor(type, sim.drive.P);
-
-    // sound. In stereo each source sits where it is in the car (car space in mm: x right, y up, z back),
-    // heard from the camera: the tailpipes at the back pointing backwards, the intake above the
-    // engine, the block, the turbo beside it. From the chase camera at rest every source plays at its
-    // mono level, so stereo there sounds like the mono mix, placed
     exhaustLayout soundLayout;
-    if (type.exhaust) soundLayout = type.exhaust(eng);
-    engineSound snd(1.0 / PHYS_DT, sim, type.exhaust ? &soundLayout : nullptr);
+    carShape shape;
+    double theta0 = 0.0;
+    double fullBrakeDecel = 8.0;  // the car's brakes on full grip (engine_sim's figure); the chassis gives less in a corner
+    std::unique_ptr<engineSound> snd;
     cameraRig cam;
-    {
+    auto setupEngine = [&](const engineType &t) -> bool {
+        if (t.bike) {
+            std::fprintf(stderr, "%s: bikes come in a later phase; pick a car engine (drive --list)\n", t.name);
+            return false;
+        }
+        engineModel e;
+        try {
+            validateDrivetrain(t.drive());
+            e = loadEngine(opt.engineSimDir + "/" + t.meshFile);
+        } catch (const std::exception &ex) {
+            std::fprintf(stderr, "%s: %s\n(build engine_sim's meshes: make -C %s)\n", t.name, ex.what(), opt.engineSimDir.c_str());
+            return false;
+        }
+        eng = std::move(e);
+        theta0 = eng.cyls[0].theta0;
+        sim = engineSim();
+        setupSim(sim, eng, t, theta0);
+        applyCalibrationEnv(sim.P);
+        sim.P.turbo.bov = true;  // engine_sim's default (--bov yes)
+        // the driven wheels slip: engine_sim's drivetrain gives them their own speed, the chassis the grip
+        sim.drive.tyreSlip = true;
+        sim.drive.vWheel = sim.drive.v;
+        fullBrakeDecel = sim.drive.P.brakeDecel;
+        shape = shapeFor(t, sim.drive.P);
+        // sound. In stereo each source sits where it is in the car (car space in mm: x right, y up, z
+        // back), heard from the camera: the tailpipes at the back pointing backwards, the intake above
+        // the engine, the block, the turbo beside it. From the chase camera at rest every source plays
+        // at its mono level, so stereo there sounds like the mono mix, placed
+        soundLayout = t.exhaust ? t.exhaust(eng) : exhaustLayout();
+        snd = std::make_unique<engineSound>(1.0 / PHYS_DT, sim, t.exhaust ? &soundLayout : nullptr);
         auto mm = [](vec3 v) { return v * 1000.f; };
-        vec3 e = shape.enginePos(), tail = shape.tailpipe();
-        snd.space = spatialMixer();
-        snd.space.init(snd.fs);
-        snd.space.add(spatialMixer::EXHAUST, mm(tail), {0.f, 0.f, 1.f}, 1.0);
-        snd.space.add(spatialMixer::INTAKE, mm(e + vec3{0.f, 0.25f, 0.f}), {}, 1.0);
-        snd.space.add(spatialMixer::BLOCK, mm(e), {}, 1.0);
-        snd.space.add(spatialMixer::TURBO, mm(e + vec3{0.35f, 0.1f, 0.f}), {}, 1.0);
+        vec3 en = shape.enginePos(), tail = shape.tailpipe();
+        snd->space = spatialMixer();
+        snd->space.init(snd->fs);
+        snd->space.add(spatialMixer::EXHAUST, mm(tail), {0.f, 0.f, 1.f}, 1.0);
+        snd->space.add(spatialMixer::INTAKE, mm(en + vec3{0.f, 0.25f, 0.f}), {}, 1.0);
+        snd->space.add(spatialMixer::BLOCK, mm(en), {}, 1.0);
+        snd->space.add(spatialMixer::TURBO, mm(en + vec3{0.35f, 0.1f, 0.f}), {}, 1.0);
         listenerPose ref;
         ref.eye = mm(cam.chaseReference());
         ref.right = {1.f, 0.f, 0.f};
-        snd.calibrateListener(ref);
-        snd.setListener(ref);
+        snd->calibrateListener(ref);
+        snd->setListener(ref);
+        type = &t;
+        return true;
+    };
+    {
+        const engineType *t = findEngineType(opt.engineType);
+        if (!t) {
+            std::fprintf(stderr, "unknown engine type \"%s\" (drive --list)\n", opt.engineType.c_str());
+            return 1;
+        }
+        typeId = t->id;
+        if (!opt.variant.empty()) {
+            const engineType *v = findVariant(*t, opt.variant);
+            if (!v) {
+                std::fprintf(stderr, "the %s has no version \"%s\" (drive --list)\n", t->name, opt.variant.c_str());
+                return 1;
+            }
+            t = v;
+            variantName = opt.variant;
+        }
+        if (!setupEngine(*t)) return 1;
+    }
+    // what the picker offers: every car engine and each of its versions
+    struct pick {
+        const engineType *t;
+        std::string id, variant, label;
+    };
+    std::vector<pick> picks;
+    for (const engineType *t : engineTypes()) {
+        if (t->bike) continue;
+        picks.push_back({t, t->id, "", t->summary});
+        for (const engineVariant &v : t->variants) picks.push_back({&v.type(), t->id, v.name, std::string("  ") + v.name + " version"});
     }
     int soundMode = opt.soundMode;
     std::unique_ptr<engineAudio> audio;
+    double volume = opt.volume;
     if (opt.sound) {
         audio = std::make_unique<engineAudio>();
         audio->play();
@@ -234,7 +321,7 @@ int main(int argc, char **argv) {
     {
         sf::ContextSettings got = window.getSettings();
         const char *ver = reinterpret_cast<const char *>(glGetString(GL_VERSION));
-        std::printf("drive: %s, OpenGL %u.%u %s (%s)\n", type.name, got.majorVersion, got.minorVersion,
+        std::printf("drive: %s, OpenGL %u.%u %s (%s)\n", type->name, got.majorVersion, got.minorVersion,
                     (got.attributeFlags & sf::ContextSettings::Attribute::Core) ? "core" : "compatibility",
                     ver ? ver : "?");
         if (got.majorVersion * 10 + got.minorVersion < 33) {
@@ -258,7 +345,6 @@ int main(int argc, char **argv) {
     carModel car;
     try {
         ren.init();
-        car.init(shape);
         if (haveFont) hud.init();
     } catch (const std::exception &ex) {
         std::fprintf(stderr, "%s\n", ex.what());
@@ -267,14 +353,69 @@ int main(int argc, char **argv) {
     // the road, and the car on it: in the right-hand lane, 20 m along
     road rd(opt.seed);
     chassis body;
-    body.P.track = shape.track;
-    body.P.a = body.P.b = shape.wheelbase * 0.5;
+    // the car's body and the chassis's measures, from the shape (again after a change of engine)
+    auto fitCar = [&]() {
+        car.init(shape);
+        body.P.track = shape.track;
+        body.P.driveFront = shape.driveFront;
+        body.P.a = shape.wheelbase * (1.0 - shape.weightFront);
+        body.P.b = shape.wheelbase * shape.weightFront;
+        body.P.gripScale = shape.grip;
+        body.P.downforce = shape.downforce;
+        cam.bonnetEye = shape.bonnetEye();
+    };
+    fitCar();
+    bool tractionControl = opt.tc;
+    double hours = opt.hour;  // the time of day
+    ren.shadows = opt.shadows;
+    double tcGain = 1.0, tcIntegral = 1.0;  // the traction control's share of the fuel it lets burn
+    tyreSound tyres(1.0 / PHYS_DT);
+    double rollFront = 0.0, rollRear = 0.0;  // the wheels' spin angles
     rd.update(20.0);
     body.placeOnRoad(rd, 20.0, road::LANE * 0.5);
     cam.snap(static_cast<float>(body.yaw));
     cam.current = static_cast<cameraRig::mode>(opt.camera);
-    cam.bonnetEye = shape.bonnetEye();
     bool dragging = false;
+    // the engine picker (Tab), and a line of news on the HUD for a moment (volume, toggles)
+    bool menuOpen = false;
+    int menuSel = 0;
+    double autoStartUntil = 0.0;  // after a change of engine it cranks itself until this sim time
+    std::string note;
+    double noteUntil = 0.0, wallClock = 0.0;
+    auto say = [&](const std::string &m) {
+        note = m;
+        noteUntil = wallClock + 2.0;
+    };
+    auto saveSettings = [&]() {
+        if (!keepSettings) return;
+        const char *cams[] = {"chase", "bonnet", "orbit"};
+        char vol[32], hr[32], dm[32];
+        std::snprintf(vol, sizeof vol, "%.2f", volume);
+        std::snprintf(hr, sizeof hr, "%.2f", hours);
+        std::snprintf(dm, sizeof dm, "%g", opt.dayMinutes);
+        std::map<std::string, std::string> kv = {
+            {"engine", typeId}, {"variant", variantName}, {"units", imperial ? "imperial" : "metric"},
+            {"camera", cams[cam.current]}, {"sound", SOUND_MODES[soundMode]}, {"hud", showHud ? "on" : "off"},
+            {"traction-control", tractionControl ? "on" : "off"}, {"shadows", ren.shadows ? "on" : "off"},
+            {"volume", vol}, {"time", hr}, {"day-minutes", dm},
+        };
+        if (!settings::save(settings::path(), kv)) std::fprintf(stderr, "drive: cannot write %s\n", settings::path().c_str());
+    };
+    // change engine: the car stays where it is, stopped, and the new engine cranks itself
+    auto switchEngine = [&](const pick &p) {
+        if (!setupEngine(*p.t)) {
+            say(std::string("cannot load ") + p.t->name);
+            return;
+        }
+        typeId = p.id;
+        variantName = p.variant;
+        fitCar();
+        body.vLat = body.yawRate = 0.0;
+        tcGain = tcIntegral = 1.0;
+        autoStartUntil = 1.2;
+        say(std::string(type->name) + (variantName.empty() ? "" : " (" + variantName + ")"));
+        saveSettings();
+    };
     sf::Vector2i lastMouse;
     // the body on its springs (visual): heave (m), pitch and roll (rad) and their rates, following the
     // ground under the four wheels and leaning with the acceleration and cornering
@@ -342,10 +483,33 @@ int main(int argc, char **argv) {
             } else if (const auto *w = e->getIf<sf::Event::MouseWheelScrolled>()) {
                 if (cam.current == cameraRig::ORBIT) cam.zoom(w->delta);
             }
-            else if (const auto *k = e->getIf<sf::Event::KeyPressed>()) {
+            else if (const auto *k = e->getIf<sf::Event::KeyPressed>(); k && menuOpen) {
+                // the picker has the keys while it is open
+                const int n = static_cast<int>(picks.size());
+                if (k->code == K::Up || k->code == K::W) menuSel = (menuSel + n - 1) % n;
+                else if (k->code == K::Down || k->code == K::S) menuSel = (menuSel + 1) % n;
+                else if (k->code == K::Enter || k->code == K::Space) {
+                    menuOpen = false;
+                    switchEngine(picks[static_cast<std::size_t>(menuSel)]);
+                } else if (k->code == K::Tab || k->code == K::Escape) menuOpen = false;
+            } else if (const auto *k = e->getIf<sf::Event::KeyPressed>()) {
                 setKey(k->code, true);
                 switch (k->code) {
                 case K::Escape: window.close(); break;
+                case K::Tab:
+                    menuOpen = true;
+                    for (std::size_t i = 0; i < picks.size(); i++)
+                        if (picks[i].id == typeId && picks[i].variant == variantName) menuSel = static_cast<int>(i);
+                    keys.fill(false);
+                    break;
+                case K::Hyphen:
+                case K::Equal: {
+                    volume = std::clamp(volume + (k->code == K::Equal ? 0.1 : -0.1), 0.0, 2.0);
+                    char b[32];
+                    std::snprintf(b, sizeof b, "volume %.0f %%", volume * 100.0);
+                    say(b);
+                    break;
+                }
                 case K::E: sim.drive.requestShift(+1, sim.time); break;
                 case K::Q: sim.drive.requestShift(-1, sim.time); break;
                 case K::T: sim.drive.setAutomatic(!sim.drive.automatic, sim.rpm(), sim.time); break;
@@ -358,10 +522,19 @@ int main(int argc, char **argv) {
                     break;
                 }
                 case K::Backspace:  // the engine from cold, the car where it is
-                    sim.reset(THETA0);
+                    sim.reset(theta0);
                     sim.ignition = true;
                     break;
                 case K::P: autosteer = !autosteer; break;
+                case K::X:
+                    tractionControl = !tractionControl;
+                    say(tractionControl ? "traction control on" : "traction control off");
+                    break;
+                case K::N: hours = std::fmod(hours + (k->shift ? 23.0 : 1.0), 24.0); break;
+                case K::G:
+                    ren.shadows = !ren.shadows;
+                    say(ren.shadows ? "shadows on" : "shadows off");
+                    break;
                 case K::M:  // stereo -> muted -> mono -> stereo
                     soundMode = soundMode == 1 ? 2 : soundMode == 2 ? 0 : 1;
                     if (audio) audio->muted = soundMode == 2;
@@ -382,6 +555,7 @@ int main(int argc, char **argv) {
         if (!window.isOpen()) break;
 
         double wall = clock.restart().asSeconds();
+        wallClock += wall;
         // scripted runs (--frames) step a fixed 1/60 s a frame: repeatable, and independent of vsync,
         // which macOS does not apply to a window that is not on screen
         double dt = opt.frames > 0 ? 1.0 / 60.0 : std::min(wall, 1.0 / 30.0);
@@ -398,13 +572,29 @@ int main(int argc, char **argv) {
             fpsFrames = 0;
         }
 
+        // scripted: the picker on screen, a change of engine halfway through
+        if (opt.reverse && frame == 5) sim.drive.requestShift(-1, sim.time);  // after the start, standing still
+        if (opt.menu && frame == 0) {
+            menuOpen = true;
+            menuSel = 3;
+        }
+        if (!opt.then.empty() && opt.frames > 0 && frame == opt.frames / 2) {
+            std::string id = opt.then, var;
+            if (auto c = id.find(':'); c != std::string::npos) {
+                var = id.substr(c + 1);
+                id = id.substr(0, c);
+            }
+            for (const pick &p : picks)
+                if (p.id == id && p.variant == var) switchEngine(p);
+        }
+
         // held controls, only while the window has focus
         bool focus = window.hasFocus();
         auto held = [&](K key) {
             auto i = static_cast<unsigned>(key);
-            return focus && i < sf::Keyboard::KeyCount && keys[i];
+            return focus && !menuOpen && i < sf::Keyboard::KeyCount && keys[i];
         };
-        sim.starter = held(K::Space) || (opt.start && frame < 60);
+        sim.starter = held(K::Space) || (opt.start && frame < 60) || sim.time < autoStartUntil;
         sim.pedalTarget = opt.throttle >= 0.0 ? opt.throttle : held(K::W) || held(K::Up) ? 1.0 : 0.0;
         sim.drive.brake = held(K::S) || held(K::Down);
         sim.drive.clutchPedal = held(K::C);
@@ -414,18 +604,23 @@ int main(int argc, char **argv) {
             double u = std::max(sim.drive.v, 1.0);
             double look = std::clamp(u * 1.1, 10.0, 60.0);
             roadSample t = rd.at(body.s + look);
-            double tx = t.x + road::LANE * 0.5 * std::cos(t.heading), tz = t.z - road::LANE * 0.5 * std::sin(t.heading);
+            // the lane's middle, aimed a little past it on the other side of any drift (pursuit alone
+            // runs wide at speed)
+            double aim = road::LANE * 0.5 - 0.6 * std::clamp(body.lateral - road::LANE * 0.5, -2.0, 2.0);
+            double tx = t.x + aim * std::cos(t.heading), tz = t.z - aim * std::sin(t.heading);
             double dx = tx - body.x, dz = tz - body.z;
             // angle to the target from the heading, > 0 to the left
             double ang = std::remainder(std::atan2(-dx, -dz) - body.yaw, 2.0 * PI);
             double kappa = 2.0 * std::sin(ang) / std::hypot(dx, dz);
-            double want = std::atan(kappa * (body.P.a + body.P.b)) * 1.15;  // a touch more for the understeer
-            double lock = body.P.steerLock / (1.0 + u * u / body.P.lockSpeed2);
+            // the geometry's angle, plus the understeer's for the cornering this asks for
+            double want = std::atan(kappa * (body.P.a + body.P.b)) * 1.15 + body.understeer() * u * u * kappa / 9.81;
+            double lock = body.lockAt(u);
             steerInput = std::clamp(want / lock, -1.0, 1.0);
 
             // and a speed limit for the curves ahead: at each point within braking distance, the speed
             // its curve allows (CORNER_G of grip) plus what braking at BRAKE_G gains on the way there
-            const double CORNER_G = 0.55 * 9.81, BRAKE_G = 5.0;
+            // (planned with margin: braking in a corner gets only the grip the cornering leaves)
+            const double CORNER_G = 0.45 * 9.81 * body.P.gripScale, BRAKE_G = 3.5;
             double reach = u * u / (2.0 * BRAKE_G) + 40.0, allowed = 1e9;
             for (double d = 0.0; d <= reach; d += 5.0) {
                 double k = std::fabs(rd.at(body.s + d).k);
@@ -433,7 +628,9 @@ int main(int argc, char **argv) {
                 allowed = std::min(allowed, std::sqrt(vCurve * vCurve + 2.0 * BRAKE_G * d));
             }
             if (sim.drive.v > allowed) sim.pedalTarget = 0.0;
-            if (sim.drive.v > allowed + 1.0) sim.drive.brake = true;
+            // and it eases off a slide rather than steering into the grass
+            if (std::fabs(body.slipRear) > 0.12 && sim.drive.v > 8.0) sim.pedalTarget = std::min(sim.pedalTarget, 0.3);
+            if (sim.drive.v > allowed + 0.5) sim.drive.brake = true;
         } else if (std::fabs(opt.steer) <= 1.0) {
             steerInput = opt.steer;
         } else {
@@ -446,22 +643,54 @@ int main(int argc, char **argv) {
         // the engine at its fixed 40 kHz step, each step one sound sample; the chassis every 40th
         sf::Clock physClock;
         physAccum += dt;
-        if (audio) snd.setListener(listener);
+        if (audio) snd->setListener(listener);
         while (physAccum >= PHYS_DT) {
             if (engineSteps++ % CHASSIS_EVERY == 0) {
                 const double cdt = CHASSIS_EVERY * PHYS_DT;
-                sim.drive.extraResist = body.step(cdt, sim.drive.v, sim.drive.mass(), steerInput, rd);
+                const double brakeForce = sim.drive.brake && std::fabs(sim.drive.v) > 0.05 ? sim.drive.mass() * fullBrakeDecel : 0.0;
+                sim.drive.extraResist = body.step(cdt, sim.drive.v, sim.drive.mass(), steerInput, rd, sim.drive.accel,
+                                                  sim.drive.tyreForce, brakeForce, sim.drive.slipRatio());
+                sim.drive.tractionPeak = body.tractionPeak;
+                // the car slows by what the tyres pass (held still, the brakes hold it fully)
+                sim.drive.P.brakeDecel = std::fabs(sim.drive.v) > 0.05 && sim.drive.brake ? body.brakeApplied / sim.drive.mass() : fullBrakeDecel;
+                sim.drive.tractionStiffness = body.tractionStiffness;
+                // traction control: it holds the driven wheels' slip near 8 % (about where the tyres
+                // push hardest) by trimming the fuel, as a real one cuts torque; the pedal (and so the
+                // gearbox's idea of how hard you are pushing) stays yours. Its share moves at a rate
+                // from how far the slip is from its target (proportional and integral; the fuel acts a combustion late)
+                double slip = sim.drive.slipRatio();
+                if (tractionControl) {
+                    // (the slip it watches is over at least 3 m/s: at walking pace the ratio jumps about)
+                    double seen = (sim.drive.vWheel - sim.drive.v) / std::max({std::fabs(sim.drive.v), std::fabs(sim.drive.vWheel), 3.0});
+                    // the slip it allows: 8 % going straight, less the harder the car corners (the
+                    // tyres' grip is shared: what spins away the cornering cannot have), and less
+                    // again once the car slides (sideslip past 2 degrees), as stability control does
+                    double cornering = std::min(1.0, std::fabs(body.latAccel) / (9.81 * body.P.gripScale));
+                    double beta = std::fabs(std::atan2(body.vLat, std::max(std::fabs(sim.drive.v), 1.0))) * 180.0 / PI;
+                    double target = 0.08 * (1.0 - 0.7 * cornering) * (1.0 - std::clamp((beta - 2.0) / 4.0, 0.0, 0.8));
+                    double err = std::clamp((target - seen) / target, -3.0, 1.0);
+                    tcIntegral = std::clamp(tcIntegral + cdt * (err > 0.0 ? 4.0 : 2.0) * err, 0.0, 1.0);
+                    tcGain = std::clamp(tcIntegral + 0.25 * err, 0.0, 1.0);
+                } else {
+                    tcGain = tcIntegral = 1.0;
+                }
+                sim.hostTrim = tcGain;
+                tyres.set(sim.drive.v, body.slipFront, body.slipRear, slip, static_cast<int>(body.ground));
                 // the grade along the heading, over the wheelbase, loads the engine
                 double front = body.groundAt(rd, 0.0, body.P.a), rear = body.groundAt(rd, 0.0, -body.P.b);
                 sim.drive.grade = (front - rear) / (body.P.a + body.P.b);
             }
             sim.step(PHYS_DT);
-            float smp = snd.sample(sim);
+            float smp = snd->sample(sim);
+            float road = tyres.sample();
             if (audio) {
                 // the stereo mix runs in every mode, so switching to it plays no stale sound
                 audioFrame f;
-                snd.stereo(f.l, f.r);
-                audio->ring.push(soundMode == 1 ? f : audioFrame{smp, smp});
+                snd->stereo(f.l, f.r);
+                if (soundMode != 1) f = audioFrame{smp, smp};
+                f.l = (f.l + road) * static_cast<float>(volume);
+                f.r = (f.r + road) * static_cast<float>(volume);
+                audio->ring.push(f);
             }
             physAccum -= PHYS_DT;
         }
@@ -502,11 +731,28 @@ int main(int argc, char **argv) {
             listener.right = normalize(vec3{static_cast<float>(view.right.x * c - view.right.z * sn), view.right.y,
                                             static_cast<float>(view.right.x * sn + view.right.z * c)});
         }
-        ren.begin(view, rd);
-        for (const road::chunk &c : rd.meshes()) ren.drawRoad(c.mesh, translate(toFloat(c.anchor - view.origin)));
-        const float roll = static_cast<float>(std::fmod(sim.drive.distance / sim.drive.P.wheelRadius, 2.0 * PI));
+        // the time of day: the clock runs at 24 h per dayMinutes, the sky, light and lamps follow it
+        if (opt.dayMinutes > 0.0) hours = std::fmod(hours + dt * 24.0 / (opt.dayMinutes * 60.0), 24.0);
+        const timeOfDay tod = skyAt(hours);
+        ren.air = tod.air;
+        ren.air.night = tod.night;
+        const mat4 carModelMat = translate(toFloat(carPos - view.origin)) * bodyTurn;
+        if (tod.lampsOn) {
+            for (int side = 0; side < 2; side++) ren.air.lampPos[side] = transformPoint(carModelMat, shape.lampPos(side));
+            ren.air.lampDir = normalize(transformPoint(bodyTurn, {0.f, -0.07f, -1.f}));
+            ren.air.lampPower = 3.2f;
+            ren.air.glow = 1.0f + 2.5f * tod.night;
+        } else {
+            ren.air.lampPower = 0.f;
+            ren.air.glow = 0.f;
+        }
+
+        // the wheels' spin: a driven axle at the driven wheels' speed, the others at the car's
+        const double R = sim.drive.P.wheelRadius;
+        rollFront = std::fmod(rollFront + (shape.driveFront > 0.f ? sim.drive.vWheel : sim.drive.v) / R * dt, 2.0 * PI);
+        rollRear = std::fmod(rollRear + (shape.driveFront < 1.f ? sim.drive.vWheel : sim.drive.v) / R * dt, 2.0 * PI);
+        vec3 wheelAt[4];
         {
-            vec3 wheelAt[4];
             const double c = std::cos(body.yaw), sn = std::sin(body.yaw);
             for (int k = 0; k < 4; k++) {
                 vec3 m = car.wheelMount(k);
@@ -514,10 +760,41 @@ int main(int argc, char **argv) {
                 dvec3 w = {body.x + m.x * c + m.z * sn, wheelGround[k] + shape.wheelRadius, body.z - m.x * sn + m.z * c};
                 wheelAt[k] = toFloat(w - view.origin);
             }
-            const float groundBank = static_cast<float>(std::atan((0.5 * (wheelGround[1] + wheelGround[3]) - 0.5 * (wheelGround[0] + wheelGround[2])) / shape.track));
-            car.draw(ren, translate(toFloat(carPos - view.origin)) * bodyTurn, wheelAt, rotateY(carYaw) * rotateZ(groundBank), roll,
-                     static_cast<float>(body.steer));
         }
+        const float groundBank = static_cast<float>(std::atan((0.5 * (wheelGround[1] + wheelGround[3]) - 0.5 * (wheelGround[0] + wheelGround[2])) / shape.track));
+        auto drawCar = [&]() {
+            car.draw(ren, carModelMat, wheelAt, rotateY(carYaw) * rotateZ(groundBank), static_cast<float>(rollFront),
+                     static_cast<float>(rollRear), static_cast<float>(body.steer));
+        };
+        // the sun's shadows: the posts (the scenery the renderer draws itself); the car's is a box below
+        if (ren.beginShadows(view, rd)) {
+            for (const road::chunk &c : rd.meshes()) ren.drawMesh(c.mesh, translate(toFloat(c.anchor - view.origin)));
+            ren.endShadows();
+        }
+        ren.begin(view, rd);
+        for (const road::chunk &c : rd.meshes()) ren.drawRoad(c.mesh, translate(toFloat(c.anchor - view.origin)));
+        // the car's shadow: a flat dark box the size of the car on the ground under it, moved away from
+        // the sun by how far it would throw the body's middle (at most a body's length), darker in
+        // sunshine, faint without it
+        {
+            const vec3 sun = ren.air.sunDir;
+            const float sunUp = std::clamp(std::max({ren.air.sunColour.x, ren.air.sunColour.y, ren.air.sunColour.z}), 0.f, 1.f);
+            float throwLen = sun.y > 0.05f ? std::min(0.5f * shape.height / sun.y * std::sqrt(1.f - sun.y * sun.y), shape.length) : 0.f;
+            vec3 flat = std::hypot(sun.x, sun.z) > 1e-4f ? normalize(vec3{sun.x, 0.f, sun.z}) : vec3{0.f, 0.f, 0.f};
+            const vec3 shift = flat * (-throwLen * sunUp);
+            const double c = std::cos(body.yaw), sn = std::sin(body.yaw);
+            const float hw = shape.width * 0.5f + 0.05f, fz = shape.frontZ() - 0.05f, rz = shape.frontZ() + shape.length + 0.05f;
+            const vec3 local[4] = {{-hw, 0.f, fz}, {hw, 0.f, fz}, {hw, 0.f, rz}, {-hw, 0.f, rz}};
+            vec3 corner[4];
+            for (int k = 0; k < 4; k++) {
+                // car space to world (x along (cos, 0, -sin), z along (sin, 0, cos)), then the throw
+                double wx = body.x + local[k].x * c + local[k].z * sn + shift.x, wz = body.z - local[k].x * sn + local[k].z * c + shift.z;
+                double wy = rd.groundHeight(wx, wz, body.s, 20.0) + road::liftAt(rd.closest(wx, wz, body.s, 20.0).lateral) + 0.02;
+                corner[k] = toFloat(dvec3{wx, wy, wz} - view.origin);
+            }
+            ren.drawGroundBox(corner, 0.25f + 0.30f * sunUp);
+        }
+        drawCar();
         if (showHud) {
             const float W = static_cast<float>(size.x), H = static_cast<float>(size.y);
             hud.begin(W, H);
@@ -528,13 +805,23 @@ int main(int argc, char **argv) {
             std::snprintf(buf, sizeof buf, "%s   camera %s   sound %s   leveller %s   voicing %s", shape.styleName, cam.name(),
                           audio ? SOUND_MODES[soundMode] : "off", audio && audio->levelling ? "on" : "off",
                           audio && audio->speakerMode ? "speaker" : "off");
-            hud.rect(12.f, 12.f, std::max(hud.width(hudLayer::MEDIUM, type.label), hud.width(hudLayer::SMALL, buf)) + 24.f, 66.f, panel);
-            hud.text(24.f, 40.f, hudLayer::MEDIUM, type.label, white);
+            hud.rect(12.f, 12.f, std::max(hud.width(hudLayer::MEDIUM, type->label), hud.width(hudLayer::SMALL, buf)) + 24.f, 66.f, panel);
+            hud.text(24.f, 40.f, hudLayer::MEDIUM, type->label, white);
             hud.text(24.f, 64.f, hudLayer::SMALL, buf, dim);
-            std::snprintf(buf, sizeof buf, "%.0f fps", fps);
+            {
+                int hh = static_cast<int>(hours), mi = static_cast<int>((hours - hh) * 60.0);
+                std::snprintf(buf, sizeof buf, "%02d:%02d   %.0f fps", hh, mi, fps);
+            }
             hud.text(W - 16.f, 30.f, hudLayer::SMALL, buf, dim, 1.f);
-            if (autosteer) hud.text(W - 16.f, 52.f, hudLayer::SMALL, "AUTOSTEER (P)", amber, 1.f);
-            if (sim.rpm() < 100.0 && !sim.starter) hud.text(W * 0.5f, H * 0.32f, hudLayer::MEDIUM, "hold Space to start the engine", white, 0.5f);
+            float ry = 52.f;
+            if (autosteer) {
+                hud.text(W - 16.f, ry, hudLayer::SMALL, "AUTOSTEER (P)", amber, 1.f);
+                ry += 22.f;
+            }
+            if (!tractionControl) hud.text(W - 16.f, ry, hudLayer::SMALL, "TC OFF (X)", red, 1.f);
+            else if (tcGain < 0.95) hud.text(W - 16.f, ry, hudLayer::SMALL, "TC", amber, 1.f);
+            if (wallClock < noteUntil) hud.text(W * 0.5f, H * 0.22f, hudLayer::MEDIUM, note, white, 0.5f);
+            if (sim.rpm() < 100.0 && !sim.starter && !menuOpen) hud.text(W * 0.5f, H * 0.32f, hudLayer::MEDIUM, "hold Space to start the engine", white, 0.5f);
             // bottom left: speed and distance
             const double speed = std::fabs(sim.drive.v) * (imperial ? 2.236936 : 3.6);
             const double dist = sim.drive.distance / (imperial ? 1609.344 : 1000.0);
@@ -566,6 +853,26 @@ int main(int argc, char **argv) {
             hud.text(bx, by + 60.f, hudLayer::SMALL, box, dim);
             if (sim.drive.clutchPedal) hud.text(bx, by + 84.f, hudLayer::SMALL, "CLUTCH", amber);
             if (!sim.ignition) hud.text(bx + 120.f, by + 84.f, hudLayer::SMALL, "IGNITION OFF", red);
+            // the engine picker
+            if (menuOpen) {
+                const int rows = std::min(16, static_cast<int>(picks.size()));
+                const float rowH = 24.f, mw = std::min(W - 80.f, 760.f), mh = rowH * static_cast<float>(rows) + 70.f;
+                const float mx = (W - mw) * 0.5f, my = (H - mh) * 0.5f;
+                hud.rect(mx, my, mw, mh, {0.f, 0.f, 0.f, 0.78f});
+                hud.text(mx + 20.f, my + 30.f, hudLayer::MEDIUM, "engine", white);
+                hud.text(mx + mw - 20.f, my + 30.f, hudLayer::SMALL, "up/down, Enter to drive, Tab to close", dim, 1.f);
+                int first = std::clamp(menuSel - rows / 2, 0, static_cast<int>(picks.size()) - rows);
+                for (int r = 0; r < rows; r++) {
+                    int i = first + r;
+                    const pick &p = picks[static_cast<std::size_t>(i)];
+                    float y = my + 62.f + rowH * static_cast<float>(r);
+                    bool sel = i == menuSel, current = p.id == typeId && p.variant == variantName;
+                    if (sel) hud.rect(mx + 10.f, y - 17.f, mw - 20.f, rowH, {1.f, 1.f, 1.f, 0.14f});
+                    std::string line = (p.variant.empty() ? std::string(p.id) + "   " : std::string("")) + p.label;
+                    while (line.size() > 4 && hud.width(hudLayer::SMALL, line) > mw - 60.f) line = line.substr(0, line.size() - 4) + "...";
+                    hud.text(mx + 24.f, y, hudLayer::SMALL, line, current ? amber : sel ? white : dim);
+                }
+            }
             hud.end();
         }
         if (const char *err = gl::error()) std::fprintf(stderr, "frame %d: %s\n", frame, err);
@@ -587,7 +894,7 @@ int main(int argc, char **argv) {
             double load = frameTime > 0.0 ? 100.0 * physTime / frameTime : 0.0;
             char title[256];
             std::snprintf(title, sizeof title, "drive - %s - %4.0f rpm - %s%s - %3.0f %s - %.0f fps, physics %2.0f%%",
-                          type.name, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.automatic ? " auto" : "",
+                          type->name, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.automatic ? " auto" : "",
                           std::fabs(sim.drive.v) * (imperial ? 2.236936 : 3.6), imperial ? "mph" : "km/h", fps, load);
             window.setTitle(title);
             titleClock.restart();
@@ -598,11 +905,12 @@ int main(int argc, char **argv) {
             const roadSample h = rd.at(body.s);
             const char *ground = body.ground == surface::asphalt ? "asphalt" : body.ground == surface::gravel ? "gravel" : "grass";
             std::printf("t %5.1f s  s %7.0f m  %5.1f km/h  %5.0f rpm  gear %s  grade %+5.1f %%  radius %6s  lat %+6.2f m  "
-                        "steer %+5.1f deg  ay %4.1f  slip %+5.1f deg  drag %5.0f N  %s\n",
+                        "steer %+5.1f deg  ay %4.1f  slip %+5.1f deg  spin %+5.2f  tc %.2f  drag %5.0f N  %s\n",
                         sim.time, body.s, sim.drive.v * 3.6, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.grade * 100.0,
                         std::fabs(h.k) > 1e-6 ? std::to_string(static_cast<int>(1.0 / h.k)).c_str() : "-", body.lateral,
                         body.steer * 180.0 / PI, body.latAccel,
-                        std::atan2(body.vLat, std::max(std::fabs(sim.drive.v), 0.1)) * 180.0 / PI, sim.drive.extraResist, ground);
+                        std::atan2(body.vLat, std::max(std::fabs(sim.drive.v), 0.1)) * 180.0 / PI, sim.drive.slipRatio(), tcGain,
+                        sim.drive.extraResist, ground);
         }
 
         frame++;
@@ -614,5 +922,6 @@ int main(int argc, char **argv) {
             window.close();
         }
     }
+    saveSettings();
     return 0;
 }

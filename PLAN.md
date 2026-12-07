@@ -43,6 +43,9 @@ drive/
     gl.hpp            GL 3.3 core from the platform headers (no loader), shader/buffer helpers
     renderer.hpp      shaders (lit + fog), sky, ground grid, corridor map, instanced scenery, shadow map (later)
     camera.hpp        chase, bonnet and orbit cameras
+    sky.hpp           the time of day: the sun's path, the sky's and light's colours, night
+    tyresound.hpp     wind, the tyres on asphalt, gravel and grass, and squeal
+    settings.hpp      the settings file
     noise.hpp         the land's height: integer-hashed value noise, in C++ and GLSL
     road.hpp          curvature profile, smoothed height, corridor, chunk streaming, road meshes and
                       posts, closest-point queries
@@ -105,6 +108,15 @@ integrates clutch, gears, wheel inertia, rolling and air resistance. `car.hpp` a
 1. **An extra resisting force on `drivetrain`** (phase 3, made): `double extraResist = 0.0;`, N
    against the motion, added to the road-load sum with the rolling resistance's sign. Zero in
    engine_sim, so it is unchanged (`regress.sh`).
+2. **Tyre slip on `drivetrain`** (phase 6, made): `bool tyreSlip = false;` and, when a host turns it
+   on, the driven wheels get their own speed (`vWheel`) joined to the car by a magic-formula curve in
+   the slip ratio peaking at `tractionPeak` with `tractionStiffness` (both set by the host each step;
+   `tyreForce` and `slipRatio()` out). Off, every path computes exactly what it did (`integrate()`
+   branches to a separate `integrateSlipping()`; the clutch's driven inertia and `outputOmega()` pick
+   the old values).
+3. **A host fuel trim on `engineSim`** (phase 6, made): `double hostTrim = 1.0;`, multiplied into
+   each combustion's heat beside the wheelie control's `tcTrim`; drive's traction control sets it. 1
+   in engine_sim, and a product with exactly 1.0 changes nothing.
 
 ## Phases
 
@@ -262,15 +274,76 @@ Each phase ends with something runnable.
   88 m/s; a longer one cut the corners and left the road, so that is left for the autosteer later).
   120 Hz on screen.
 
-### Phase 6: feel and polish
-- A friction circle: drive force and cornering share the tyres' grip; wheelspin and power oversteer
-  with the strong engines (LaFerrari, Agera R). Tyre squeal from slip, mixed into the audio.
-- Wind noise rising with speed; tyres on asphalt vs gravel.
-- Time of day: sun angle, sky colour and fog colour on a slow cycle; headlights at night.
-- An in-game engine picker (list from the registry, variants and tuned builds) that rebuilds the
-  `engineSim` without restarting.
-- Shadows from the sun (one cascaded shadow map).
-- Settings saved to a small file (units, camera, volume).
+### Phase 6: feel and polish (done)
+- **Wheelspin** (engine_simulator change 2): the driven wheels have their own speed; engine_sim pushes
+  the car through a slip-ratio curve (peaking near 10 % slip, about 70 % of the peak spinning freely)
+  whose peak and stiffness the chassis sets each millisecond. The wheels drawn on a driven axle spin
+  at its speed. Drive layouts: the inline-4 front, the RS 3 all (50/50) and the RB26 all (35/65),
+  the rest rear.
+- **Grip shared** (`src/car.hpp`): load moves between the axles with the acceleration; the driven
+  axles by combined slip (the tyre's one force grows with its total slip, slip ratio and slip angle
+  each against its own peak, and points along it), so a spinning wheel loses its cornering grip:
+  power oversteer at the back, understeer at the front. Without traction control the LaFerrari on
+  half lock at full throttle drifts (sideslip to 32 degrees, the rears at 85 % slip).
+- **Brakes as with ABS that minds the cornering**: 70 % at the front, each axle braked with at most
+  80 % of the grip its cornering leaves; the car slows by what the tyres pass (engine_sim's
+  `brakeDecel` is set to it each step). Braking hard mid-corner therefore stops less hard instead of
+  spinning the car.
+- **Handling made stable**: cornering stiffness from the static axle loads (a tyre's barely grows
+  with load, its grip does; scaling both made a car that oversteers when braking), the rear 25 %
+  stiffer for a road car's stable understeer, and the steering's lock at speed includes what the
+  understeer asks for. Per body: weight on the front (hatch 61 %, saloon 58 %, coupe 53 %, mid-engined
+  42 %), grip (0.95 to 1.15, the open-wheeler's slicks 1.45) and downforce (the open-wheeler about
+  twice its weight at 250 km/h, the supercars a little).
+- **Relaxed tyres, one model at every speed** (replacing phase 3's kinematic model at walking pace and
+  its blend into the dynamic one, which wiped out any slide that dropped under ~22 km/h along the
+  nose within a tenth of a second): each axle's slip angle is state the tyre carries, catching up
+  with what its motion asks for over 0.5 m of rolling, solved exactly each step, so nothing divides
+  by a vanishing speed. Below 3 m/s a damper on each contact's sideways motion (critical for the
+  tyre's spring and the axle's mass, within the grip) settles a crawling or parked car. Checked:
+  parked 10 s without moving; full lock at a crawl turns tight with the geometric sideslip (~20
+  degrees); reversing straight stays straight, at full lock it holds its arc at walking pace and
+  spins past ~25 km/h (steered wheels trailing, as in a real car); the Agera R's launch slide (the
+  case in the recording) now builds to fully sideways and unwinds over ~1.5 s instead of snapping
+  straight; the eight-car autosteer check is unchanged. `--reverse` selects R in a scripted run.
+- **Traction control** (X; on by default; `--no-tc`): a fuel trim (engine_simulator change 3), so
+  the gearbox still reads your pedal. It holds the slip near 8 %, less while cornering and less again
+  once the car slides (stability control's job), proportional and integral, the slip seen over at
+  least 3 m/s. HUD: "TC" while it acts, "TC OFF" when off.
+- **Sound** (`src/tyresound.hpp`), mixed into the engine's stream: wind (with the speed squared), a
+  low roar on asphalt, a crunch of grit on gravel, a swish and thump on grass, and squeal (two
+  narrow, slowly wobbling resonances) past ~5 degrees of slip angle or ~8 % slip ratio on asphalt.
+  Levels against an engine's ~0.04 rms: wind and roar 0.005 at 130 km/h and 0.014 at 250, gravel
+  0.015 at 80, a hard slide 0.025, a burnout 0.03. Volume: - and =.
+- **Time of day** (`src/sky.hpp`): the sun rises in the east at 6:00, is 55 degrees up in the south
+  at noon, sets at 18:00; sun, sky, ambient and fog colours follow its height through a golden low
+  sun, dusk and night (faint blue sky light, stars). A day takes 24 minutes (`--day-minutes`, 0
+  stops the clock); `--time hh:mm`; N an hour on (Shift+N back). The HUD shows the time.
+- **Lamps**: below about 2 degrees of sun the headlamps come on: two cones lighting everything they
+  reach, and the lamps' own colours glow (the tail lamps red). Lamp colours are marked by being past
+  1 in every channel.
+- **Shadows** (G; `--no-shadows`): one 2048 x 2048 map of the sun's view of a 150 m box ahead of the
+  camera, moved in whole texels; the near trees and rocks and the posts cast; everything lit reads it
+  with a 4-tap filtered comparison, fading out at the box's edges. Off at night. The car's own shadow
+  is a flat dark box the size of the car on the ground under it (`drawGroundBox`), moved away from
+  the sun by how far it throws the body's middle (at most a body's length): 55 % dark in sunshine,
+  25 % at night.
+- **Engine picker** (Tab): every car engine and its versions; up/down and Enter. The new engine,
+  its car and its sound are built where the car stands; the car stops and the engine cranks itself.
+  `--then id[:variant]` does it halfway through a scripted run, `--menu` shows the picker.
+- **Settings** (`src/settings.hpp`): `~/.config/drive/settings.txt` (or `$XDG_CONFIG_HOME`): engine,
+  version, units, camera, sound, HUD, traction control, shadows, volume, time, day length. Read at
+  start (the command line wins), written on quitting and on changing engine; scripted runs and
+  `--no-settings` leave it alone.
+- Checked: autosteer drives 3 minutes with eight cars (RS 3, LaFerrari, inline-4, CA2006, Agera R,
+  Mustang V6, LFA, RB26): all on the asphalt throughout, sideslip under 4 degrees, except the Agera R
+  touching the gravel shoulder briefly at 322 km/h. The LaFerrari, 0-100 km/h from a standing start:
+  about 5 s with traction control (it spins for the first half second, then holds ~8-10 %), 5.3 s
+  without. 120 Hz on screen with shadows. engine_simulator: `regress.sh` with both changes: 424 items
+  identical (parameters, self-tests, physics tests, every rendered sound's hash); two screenshots
+  differ by 4 and 1 pixels (at most 13 levels), the GPU noise seen in every run.
+- To improve: launches (0-100 slower than the real cars: the clutch's launch logic and the first
+  burst of wheelspin); the autosteer drives with margin (0.45 g corners, 3.5 m/s^2 planned braking).
 
 ### Later
 - Bikes: lean from the steering and speed, a rider, wheelies from engine_sim's wheelie control,
