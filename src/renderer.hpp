@@ -1,10 +1,18 @@
 // the world renderer: per-frame view, one shared atmosphere (sun, ambient, sky, fog), and the passes that
-// use it: sky, ground, lit meshes. Colours are linear; each fragment shader converts to sRGB at the end.
+// use it: sky, ground, scenery, lit meshes. Colours are linear; each fragment shader converts to sRGB
+// at the end.
+//
+// The ground is the land eased to the road (road.hpp's corridor). The GPU cannot search the road for
+// the closest point, so the road's level and the distance from it are drawn from above into a
+// texture around the camera (the corridor map) whenever the road or the map's place changes; the
+// ground and the scenery read it.
 #pragma once
 #include "gl.hpp"
 #include "mathx.hpp"
 #include "mesh.hpp"
 #include "noise.hpp"
+#include "road.hpp"
+#include "scenery.hpp"
 
 // the light and air, the same in every pass so fog meets the sky at the horizon
 struct atmosphere {
@@ -76,32 +84,55 @@ void main() {
     colour = vec4(toSrgb(fogged(c, vPos)), 1.0);
 })";
 
-// the ground: a grid around the camera, displaced on the GPU by the land's height (terrain::field's
-// GLSL twin), so the road (built on the CPU from the same function) sits exactly on it. Its grass
-// pattern comes from world position (render-relative + uPatternOffset, the origin wrapped to the
-// pattern's period so it stays small)
+// the ground's height in GLSL, for the vertex shaders that stand on it: the land (terrain::field's
+// twin, its small octaves fading with distance) eased to the road's level by the corridor map
+inline std::string groundGlsl() {
+    return terrain::field::glsl() + road::corridorGlsl() + R"(
+uniform vec3 uEye;
+uniform sampler2D uCorridor;  // r: the road's level, g: m from its centre line (far: none near)
+uniform vec2 uCorridorMin;    // render-relative corner of the map
+uniform float uCorridorSize;  // m across it
+// at render-relative p, dist m from the eye: (height, m from the road)
+vec2 groundAt(vec2 p, float dist) {
+    float land = terrainHeight(p + uTerrainOffset, dist);
+    vec2 c = textureLod(uCorridor, (p - uCorridorMin) / uCorridorSize, 0.0).rg;
+    return vec2(corridor(land, c.r, c.g), c.g);
+}
+)";
+}
+
+// the ground: a grid around the camera, displaced on the GPU by groundAt, so the road (built on the
+// CPU from the same functions) sits exactly on it. Its grass pattern comes from world position
+// (render-relative + uPatternOffset, the origin wrapped to the pattern's period so it stays small)
 inline std::string groundVs() {
-    return std::string("#version 330 core\n") + terrain::field::glsl() + R"(
+    return std::string("#version 330 core\n") + groundGlsl() + R"(
 layout(location = 0) in vec3 aPos;
 uniform mat4 uViewProj;
 uniform vec2 uGridCenter;
-out vec3 vPos, vNormal, vColour;
+out vec3 vPos, vNormal;
+out float vRoad;
 void main() {
     vec2 p = aPos.xz + uGridCenter;  // render-relative
-    vec2 q = p + uTerrainOffset;     // on the land's lattice
-    float h = terrainHeight(q);
-    const float e = 1.0;
-    float dx = terrainHeight(q + vec2(e, 0.0)) - terrainHeight(q - vec2(e, 0.0));
-    float dz = terrainHeight(q + vec2(0.0, e)) - terrainHeight(q - vec2(0.0, e));
-    vNormal = normalize(vec3(-dx / (2.0 * e), 1.0, -dz / (2.0 * e)));
-    vPos = vec3(p.x, h, p.y);
-    vColour = vec3(1.0);
+    float dist = length(p - uEye.xz);
+    vec2 g = groundAt(p, dist);
+    float e = max(1.0, dist * 0.01);
+    float dx = groundAt(p + vec2(e, 0.0), dist).x - g.x;
+    float dz = groundAt(p + vec2(0.0, e), dist).x - g.x;
+    vNormal = normalize(vec3(-dx / e, 1.0, -dz / e));
+    vPos = vec3(p.x, g.x, p.y);
+    vRoad = g.y;
     gl_Position = uViewProj * vec4(vPos, 1.0);
 })";
 }
 
-inline const char *GROUND_FS_MAIN = R"(
-in vec3 vPos, vNormal, vColour;
+// the ground's colour: grass, lusher then sandy in the low ground, drier then rocky on the high, bare
+// earth and rock on steep banks, and a mown verge along the road
+inline std::string groundFsMain() {
+    char defs[128];
+    std::snprintf(defs, sizeof defs, "\nconst float VERGE = %.3f;\n", road::FLAT);
+    return std::string(defs) + R"(
+in vec3 vPos, vNormal;
+in float vRoad;
 uniform vec2 uPatternOffset;
 out vec4 colour;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -117,12 +148,27 @@ void main() {
     vec2 p = vPos.xz + uPatternOffset;
     // every scale divides the 1000 m period (uPatternOffset wraps by it): 25, 100, 400 cells
     float n = vnoise(p / 40.0, 25.0) * 0.6 + vnoise(p / 10.0, 100.0) * 0.3 + vnoise(p / 2.5, 400.0) * 0.1;
-    vec3 grass = mix(vec3(0.09, 0.15, 0.04), vec3(0.24, 0.29, 0.10), n);
-    vec3 dry = vec3(0.30, 0.27, 0.14);
+    float big = vnoise(p / 200.0, 5.0);  // patches a few hundred m across
     vec3 n3 = normalize(vNormal);
-    vec3 c = mix(grass, dry, smoothstep(0.03, 0.12, 1.0 - n3.y) * 0.6);  // steeper ground a little drier
+    float slope = 1.0 - n3.y, h = vPos.y;
+    vec3 grass = mix(vec3(0.09, 0.15, 0.04), vec3(0.24, 0.29, 0.10), n);
+    vec3 lush = vec3(0.05, 0.12, 0.03) * (0.8 + 0.4 * n);
+    vec3 dry = vec3(0.30, 0.27, 0.14) * (0.85 + 0.3 * n);
+    vec3 sand = vec3(0.45, 0.40, 0.27) * (0.85 + 0.3 * n);
+    vec3 rock = vec3(0.27, 0.26, 0.24) * (0.7 + 0.6 * n);
+    vec3 earth = vec3(0.21, 0.15, 0.09) * (0.8 + 0.4 * n);
+    vec3 c = grass;
+    c = mix(c, lush, smoothstep(-6.0, -20.0, h + 8.0 * (big - 0.5)) * 0.7);
+    c = mix(c, sand, smoothstep(-24.0, -30.0, h + 10.0 * (big - 0.5) + 3.0 * n));
+    c = mix(c, dry, smoothstep(12.0, 26.0, h + 10.0 * (big - 0.5)) * 0.7);
+    c = mix(c, rock, smoothstep(28.0, 34.0, h + 12.0 * (big - 0.5) + 5.0 * n));
+    c = mix(c, dry, smoothstep(0.02, 0.07, slope) * 0.5);
+    c = mix(c, mix(earth, rock, smoothstep(0.4, 0.7, n)), smoothstep(0.06, 0.12, slope));
+    float verge = 1.0 - smoothstep(VERGE - 1.5, VERGE + 1.0, vRoad);
+    c = mix(c, vec3(0.15, 0.23, 0.07) * (0.9 + 0.2 * n), verge * 0.75);
     colour = vec4(toSrgb(fogged(lit(c, n3), vPos)), 1.0);
 })";
+}
 
 inline const char *SKY_VS = R"(#version 330 core
 uniform vec3 uRight, uUp, uForward;
@@ -142,7 +188,65 @@ void main() {
     colour = vec4(toSrgb(skyColour(vec3(d.x, max(d.y, 0.0), d.z))), 1.0);
 })";
 
-inline std::string fragment(const char *body) { return std::string("#version 330 core\n") + ATMOS + body; }
+inline std::string fragment(const std::string &body) { return std::string("#version 330 core\n") + ATMOS + body; }
+
+// the corridor map: drawn from above, each fragment the road's level and the distance from its
+// centre line; where strips overlap the nearer road wins (the depth is the distance)
+inline const char *CORRIDOR_VS = R"(#version 330 core
+layout(location = 0) in vec3 aPos;     // relative to the map's corner; y: the road's level
+layout(location = 2) in vec3 aColour;  // x: m across the road, signed
+uniform float uSize;
+out float vLevel, vAcross;
+void main() {
+    vLevel = aPos.y;
+    vAcross = aColour.x;
+    gl_Position = vec4(aPos.xz / uSize * 2.0 - 1.0, 0.0, 1.0);
+})";
+inline const char *CORRIDOR_FS = R"(#version 330 core
+in float vLevel, vAcross;
+uniform float uDepthScale;
+layout(location = 0) out vec2 o;
+void main() {
+    o = vec2(vLevel, abs(vAcross));
+    gl_FragDepth = abs(vAcross) * uDepthScale;
+})";
+
+// scenery, instanced: each instance (attribute 3: x, z from uInstanceOrigin, scale, angle; 4: tint)
+// stands on groundAt, or is dropped when the road is within uClear m of it, and shrinks away towards
+// uFar m from the eye
+inline std::string sceneryVs() {
+    return std::string("#version 330 core\n") + groundGlsl() + R"(
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec3 aColour;
+layout(location = 3) in vec4 aInstance;
+layout(location = 4) in float aTint;
+uniform mat4 uViewProj;
+uniform vec2 uInstanceOrigin;  // render-relative
+uniform float uFar, uClear;
+uniform vec2 uRange;  // m from the eye this mesh is drawn over (its level of detail)
+out vec3 vPos, vNormal, vColour;
+void main() {
+    vec2 rel = uInstanceOrigin + aInstance.xy;
+    float dist = length(rel - uEye.xz);
+    vec2 g = dist >= uRange.x && dist < uRange.y ? groundAt(rel, dist) : vec2(0.0);
+    float sc = aInstance.z * (1.0 - smoothstep(uFar * 0.82, uFar, dist));
+    if (dist < uRange.x || dist >= uRange.y || g.y < uClear || sc <= 0.0) {
+        vPos = vNormal = vColour = vec3(0.0);
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);  // every vertex the same point outside: nothing drawn
+        return;
+    }
+    float c = cos(aInstance.w), s = sin(aInstance.w);
+    vec3 lp = aPos * sc;
+    lp.xz = vec2(c * lp.x + s * lp.z, -s * lp.x + c * lp.z);
+    vec3 n = aNormal;
+    n.xz = vec2(c * n.x + s * n.z, -s * n.x + c * n.z);
+    vPos = vec3(rel.x, g.x, rel.y) + lp;
+    vNormal = n;
+    vColour = aColour * (0.75 + 0.5 * aTint);
+    gl_Position = uViewProj * vec4(vPos, 1.0);
+})";
+}
 
 }  // namespace shaders
 
@@ -152,8 +256,36 @@ public:
 
     void init() {
         meshProg = gl::program(shaders::MESH_VS, shaders::fragment(shaders::MESH_FS_MAIN).c_str(), "mesh");
-        groundProg = gl::program(shaders::groundVs().c_str(), shaders::fragment(shaders::GROUND_FS_MAIN).c_str(), "ground");
+        groundProg = gl::program(shaders::groundVs().c_str(), shaders::fragment(shaders::groundFsMain()).c_str(), "ground");
         skyProg = gl::program(shaders::SKY_VS, shaders::fragment(shaders::SKY_FS_MAIN).c_str(), "sky");
+        corridorProg = gl::program(shaders::CORRIDOR_VS, shaders::CORRIDOR_FS, "corridor");
+        sceneryProg = gl::program(shaders::sceneryVs().c_str(), shaders::fragment(shaders::MESH_FS_MAIN).c_str(), "scenery");
+        conifer.upload(scenery::conifer());
+        coniferFar.upload(scenery::coniferFar());
+        broadleaf.upload(scenery::broadleaf());
+        broadleafFar.upload(scenery::broadleafFar());
+        rocks.upload(scenery::rock());
+
+        // the corridor map: RG32F (level, distance), and a depth buffer so the nearer road wins
+        glGenTextures(1, &corridorTex);
+        glBindTexture(GL_TEXTURE_2D, corridorTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG32F, CORRIDOR_RES, CORRIDOR_RES, 0, GL_RG, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+        const float none[4] = {0.f, NO_ROAD, 0.f, 0.f};
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, none);
+        glGenRenderbuffers(1, &corridorDepth);
+        glBindRenderbuffer(GL_RENDERBUFFER, corridorDepth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, CORRIDOR_RES, CORRIDOR_RES);
+        glGenFramebuffers(1, &corridorFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, corridorFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, corridorTex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, corridorDepth);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            throw std::runtime_error("the corridor map's framebuffer is incomplete");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glGenVertexArrays(1, &emptyVao);  // the sky's full-screen triangle has no attributes, but core needs a VAO
 
         // the ground grid: (2 GRID_N + 1)^2 vertices, about 1.5 m apart under the camera and spreading
@@ -181,14 +313,20 @@ public:
         glFrontFace(GL_CCW);
     }
     ~worldRenderer() {
-        for (GLuint p : {meshProg, groundProg, skyProg})
+        for (GLuint p : {meshProg, groundProg, skyProg, corridorProg, sceneryProg})
             if (p) glDeleteProgram(p);
         if (emptyVao) glDeleteVertexArrays(1, &emptyVao);
+        if (corridorFbo) glDeleteFramebuffers(1, &corridorFbo);
+        if (corridorDepth) glDeleteRenderbuffers(1, &corridorDepth);
+        if (corridorTex) glDeleteTextures(1, &corridorTex);
     }
 
-    // start a frame: clear, sky, ground. The caller then draws meshes with drawMesh, the road with drawRoad
-    void begin(const frameView &v, const terrain::field &land) {
+    // start a frame: the corridor map if the road or the camera moved it, then clear, sky, ground and
+    // scenery. The caller then draws meshes with drawMesh, the road with drawRoad
+    void begin(const frameView &v, const road &rd) {
         view = v;
+        const terrain::field &land = rd.terrainField();
+        updateCorridor(rd, v);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         // sky first, behind everything: no depth test or writes (it sits on the far plane, which the
@@ -212,22 +350,43 @@ public:
         // steps; the render origin is a multiple of it), its height and pattern from world position
         glUseProgram(groundProg);
         setAtmosphere(groundProg);
+        setGround(groundProg, land);
         setMatrices(groundProg, identity());
         auto snap = [](double origin, float eye) {
             double w = origin + eye;
             return static_cast<float>(std::floor(w / GRID_SNAP) * GRID_SNAP - origin);
         };
         glUniform2f(glGetUniformLocation(groundProg, "uGridCenter"), snap(v.origin.x, v.eye.x), snap(v.origin.z, v.eye.z));
-        auto wrapLand = [](double a) { return static_cast<float>(a - std::floor(a / terrain::PERIOD) * terrain::PERIOD); };
-        glUniform2f(glGetUniformLocation(groundProg, "uTerrainOffset"), wrapLand(v.origin.x), wrapLand(v.origin.z));
-        GLuint salts[terrain::NUM_OCTAVES];
-        for (int o = 0; o < terrain::NUM_OCTAVES; o++) salts[o] = land.salt(o);
-        glUniform1uiv(glGetUniformLocation(groundProg, "uSalt"), terrain::NUM_OCTAVES, salts);
         // the pattern repeats every PATTERN_PERIOD (grid lines and noise both divide it), so the origin
         // is wrapped to it: the pattern stays continuous when the origin jumps, and the offset small
         auto wrap = [](double a) { return static_cast<float>(a - std::floor(a / PATTERN_PERIOD) * PATTERN_PERIOD); };
         glUniform2f(glGetUniformLocation(groundProg, "uPatternOffset"), wrap(v.origin.x), wrap(v.origin.z));
         ground.draw();
+
+        // scenery over the land around the camera
+        glUseProgram(sceneryProg);
+        setAtmosphere(sceneryProg);
+        setGround(sceneryProg, land);
+        setMatrices(sceneryProg, identity());
+        updateScenery(land, v);
+        glUniform2f(glGetUniformLocation(sceneryProg, "uInstanceOrigin"), static_cast<float>(sceneryCentre.x - v.origin.x),
+                    static_cast<float>(sceneryCentre.z - v.origin.z));
+        const struct {
+            const gpuMesh &mesh;
+            double from, to, far, clear;
+        } kinds[] = {
+            {conifer, 0.0, TREE_LOD, TREE_FAR, road::FLAT + 4.0},
+            {coniferFar, TREE_LOD, TREE_FAR, TREE_FAR, road::FLAT + 4.0},
+            {broadleaf, 0.0, TREE_LOD, TREE_FAR, road::FLAT + 4.0},
+            {broadleafFar, TREE_LOD, TREE_FAR, TREE_FAR, road::FLAT + 4.0},
+            {rocks, 0.0, ROCK_FAR, ROCK_FAR, road::FLAT + 1.0},
+        };
+        for (const auto &k : kinds) {
+            glUniform2f(glGetUniformLocation(sceneryProg, "uRange"), static_cast<float>(k.from), static_cast<float>(k.to));
+            glUniform1f(glGetUniformLocation(sceneryProg, "uFar"), static_cast<float>(k.far));
+            glUniform1f(glGetUniformLocation(sceneryProg, "uClear"), static_cast<float>(k.clear));
+            k.mesh.drawInstanced();
+        }
 
         glUseProgram(meshProg);
         setAtmosphere(meshProg);
@@ -252,11 +411,101 @@ public:
     static constexpr double GRID_SNAP = 32.0;         // m: the grid follows the camera in these steps
     static constexpr float GROUND_HALF = 4000.f;      // m: fog hides it long before the edge
     static constexpr double PATTERN_PERIOD = 1000.0;  // m: the ground pattern's repeat
+    static constexpr int CORRIDOR_RES = 1536;         // the corridor map's texels a side
+    static constexpr double CORRIDOR_TEXEL = 4.0;     // m a texel: it covers 6144 m around the camera
+    static constexpr double CORRIDOR_SNAP = 256.0;    // m: the map moves in these steps
+    static constexpr float NO_ROAD = 1.0e4f;          // the distance where no road was drawn
+    static constexpr double TREE_FAR = 1300.0, ROCK_FAR = 700.0;  // m: scenery is drawn this far
+    static constexpr double TREE_LOD = 250.0;         // m: trees are simpler beyond this
+    static constexpr double SCENERY_SNAP = 128.0;     // m: where it stands is worked out again in these steps
 
 private:
-    GLuint meshProg = 0, groundProg = 0, skyProg = 0, emptyVao = 0;
-    gpuMesh ground;
+    GLuint meshProg = 0, groundProg = 0, skyProg = 0, corridorProg = 0, sceneryProg = 0, emptyVao = 0;
+    GLuint corridorTex = 0, corridorDepth = 0, corridorFbo = 0;
+    gpuMesh ground, conifer, coniferFar, broadleaf, broadleafFar, rocks, corridorStrip;
     frameView view;
+    dvec3 corridorCorner;      // world position of the map's corner (x, z)
+    int corridorVersion = -1;  // the road's version it was drawn from
+    dvec3 sceneryCentre = {1e300, 0.0, 1e300};  // world (x, z) the scenery was placed around
+    std::unique_ptr<scenery::placer> placer;
+    const terrain::field *placerFor = nullptr;
+
+    // place the scenery again when the camera has moved its snapped centre: out to the drawing distance
+    // plus a snap step, so the centre can lag the camera by that much
+    void updateScenery(const terrain::field &land, const frameView &v) {
+        auto snap = [](double a) { return std::floor(a / SCENERY_SNAP + 0.5) * SCENERY_SNAP; };
+        dvec3 c = {snap(v.origin.x + v.eye.x), 0.0, snap(v.origin.z + v.eye.z)};
+        if (c.x == sceneryCentre.x && c.z == sceneryCentre.z) return;
+        sceneryCentre = c;
+        if (!placer || placerFor != &land) {  // it keeps a reference to the road's land
+            placer = std::make_unique<scenery::placer>(land);
+            placerFor = &land;
+        }
+        std::vector<float> placed[3];
+        placer->gather(c.x, c.z, TREE_FAR + SCENERY_SNAP, ROCK_FAR + SCENERY_SNAP, placed);
+        // trees in two levels of detail; each list covers its range from wherever the camera is
+        // within a snap step of the centre (the shader picks by the actual distance)
+        auto split = [](const std::vector<float> &all, std::vector<float> &nearList, std::vector<float> &farList) {
+            const double reach = SCENERY_SNAP * 0.75;  // farther than the camera can be from the centre
+            for (std::size_t n = 0; n < all.size(); n += 5) {
+                double d = std::hypot(all[n], all[n + 1]);
+                auto it = all.begin() + static_cast<std::ptrdiff_t>(n);
+                if (d < TREE_LOD + reach) nearList.insert(nearList.end(), it, it + 5);
+                if (d > TREE_LOD - reach) farList.insert(farList.end(), it, it + 5);
+            }
+        };
+        std::vector<float> nearC, farC, nearB, farB;
+        split(placed[0], nearC, farC);
+        split(placed[1], nearB, farB);
+        conifer.instances(nearC, 5);
+        coniferFar.instances(farC, 5);
+        broadleaf.instances(nearB, 5);
+        broadleafFar.instances(farB, 5);
+        rocks.instances(placed[2], 5);
+    }
+
+    // redraw the corridor map when the road changed or the camera has moved its snapped centre
+    void updateCorridor(const road &rd, const frameView &v) {
+        const double size = CORRIDOR_RES * CORRIDOR_TEXEL;
+        auto snap = [](double a) { return std::floor(a / CORRIDOR_SNAP + 0.5) * CORRIDOR_SNAP; };
+        dvec3 corner = {snap(v.origin.x + v.eye.x) - size * 0.5, 0.0, snap(v.origin.z + v.eye.z) - size * 0.5};
+        if (corridorVersion == rd.version() && corner.x == corridorCorner.x && corner.z == corridorCorner.z) return;
+        corridorVersion = rd.version();
+        corridorCorner = corner;
+        corridorStrip.upload(rd.corridorStrip(corner));
+
+        GLint vp[4];
+        glGetIntegerv(GL_VIEWPORT, vp);
+        glBindFramebuffer(GL_FRAMEBUFFER, corridorFbo);
+        glViewport(0, 0, CORRIDOR_RES, CORRIDOR_RES);
+        glClearColor(0.f, NO_ROAD, 0.f, 0.f);
+        glClearDepth(1.0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDisable(GL_CULL_FACE);
+        glUseProgram(corridorProg);
+        glUniform1f(glGetUniformLocation(corridorProg, "uSize"), static_cast<float>(size));
+        glUniform1f(glGetUniformLocation(corridorProg, "uDepthScale"), static_cast<float>(1.0 / (road::CORRIDOR + 1.0)));
+        corridorStrip.draw();
+        glEnable(GL_CULL_FACE);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(vp[0], vp[1], vp[2], vp[3]);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+    }
+
+    // the uniforms groundGlsl reads (uEye comes with the atmosphere)
+    void setGround(GLuint p, const terrain::field &land) {
+        auto wrapLand = [](double a) { return static_cast<float>(a - std::floor(a / terrain::PERIOD) * terrain::PERIOD); };
+        glUniform2f(glGetUniformLocation(p, "uTerrainOffset"), wrapLand(view.origin.x), wrapLand(view.origin.z));
+        GLuint salts[terrain::NUM_OCTAVES];
+        for (int o = 0; o < terrain::NUM_OCTAVES; o++) salts[o] = land.salt(o);
+        glUniform1uiv(glGetUniformLocation(p, "uSalt"), terrain::NUM_OCTAVES, salts);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, corridorTex);
+        glUniform1i(glGetUniformLocation(p, "uCorridor"), 0);
+        glUniform2f(glGetUniformLocation(p, "uCorridorMin"), static_cast<float>(corridorCorner.x - view.origin.x),
+                    static_cast<float>(corridorCorner.z - view.origin.z));
+        glUniform1f(glGetUniformLocation(p, "uCorridorSize"), static_cast<float>(CORRIDOR_RES * CORRIDOR_TEXEL));
+    }
 
     void setMatrices(GLuint p, const mat4 &model) {
         glUniformMatrix4fv(glGetUniformLocation(p, "uViewProj"), 1, GL_FALSE, view.viewProj.m.data());

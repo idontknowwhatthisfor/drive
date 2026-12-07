@@ -41,13 +41,16 @@ public:
     }
 
     // world placement: position (render-relative), heading yaw, pitch (nose up > 0) and bank (right
-    // side up > 0) from the ground under it, and the wheels' roll angle (rad)
-    void draw(worldRenderer &ren, vec3 pos, float yaw, float pitch, float bank, float roll) const {
+    // side up > 0) from the ground under it, the wheels' roll angle and the front wheels' steer (rad,
+    // > 0 left)
+    void draw(worldRenderer &ren, vec3 pos, float yaw, float pitch, float bank, float roll, float steer = 0.f) const {
         mat4 place = translate(pos) * rotateY(yaw) * rotateX(pitch) * rotateZ(bank);
         ren.drawMesh(body, place);
         const float x = track * 0.5f, z = wheelbase * 0.5f;
-        for (vec3 at : {vec3{-x, wheelRadius, -z}, vec3{x, wheelRadius, -z}, vec3{-x, wheelRadius, z}, vec3{x, wheelRadius, z}})
-            ren.drawMesh(wheel, place * translate(at) * rotateX(-roll));  // forward travel turns the top forward
+        for (vec3 at : {vec3{-x, wheelRadius, -z}, vec3{x, wheelRadius, -z}, vec3{-x, wheelRadius, z}, vec3{x, wheelRadius, z}}) {
+            mat4 turn = at.z < 0.f ? rotateY(steer) : identity();  // the front ones steer
+            ren.drawMesh(wheel, place * translate(at) * turn * rotateX(-roll));  // forward travel turns the top forward
+        }
     }
 
 private:

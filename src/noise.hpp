@@ -13,12 +13,18 @@ namespace terrain {
 struct octave {
     double cell;  // m between lattice points; divides PERIOD
     double amp;   // m: the octave spans -amp..+amp
+    double fadeFrom, fadeTo;  // m from the eye: the GPU's ground grid is too coarse for this octave
+                              // beyond fadeTo, so it fades it out from fadeFrom (0: never)
 };
 
-// gentle rolling land: the steepest a road can meet is about 10 % (drive --selftest checks the road)
+// gentle rolling land, with smaller bumps and dips on top. The road takes a smoothed line over it
+// (road.hpp), so the land's own steepness is not the road's
 constexpr double PERIOD = 192000.0;
-constexpr octave OCTAVES[] = {{1600.0, 38.0}, {480.0, 9.0}, {160.0, 2.2}};
-constexpr int NUM_OCTAVES = 3;
+constexpr octave OCTAVES[] = {
+    {1600.0, 38.0, 0.0, 0.0}, {480.0, 9.0, 0.0, 0.0}, {160.0, 2.2, 0.0, 0.0},
+    {48.0, 0.65, 250.0, 500.0}, {16.0, 0.12, 60.0, 120.0},
+};
+constexpr int NUM_OCTAVES = 5;
 
 inline std::uint32_t mix32(std::uint32_t x) {  // "lowbias32" (Chris Wellons)
     x ^= x >> 16;
@@ -69,8 +75,9 @@ public:
 
     std::uint32_t salt(int o) const { return seed * 0x9e3779b9U + static_cast<std::uint32_t>(o) * 0x85ebca6bU; }
 
-    // the same height in GLSL: `float terrainHeight(vec2 p)` for p = render-relative xz + uTerrainOffset
-    // (the render origin wrapped to PERIOD), with uniform uint uSalt[NUM_OCTAVES]
+    // the same height in GLSL: `float terrainHeight(vec2 p, float dist)` for p = render-relative xz +
+    // uTerrainOffset (the render origin wrapped to PERIOD), dist m from the eye (the small octaves fade
+    // with it), with uniform uint uSalt[NUM_OCTAVES]. Within the nearest fadeFrom it is height() exactly
     static std::string glsl() {
         std::string s = R"(
 uniform vec2 uTerrainOffset;
@@ -92,13 +99,18 @@ float valueNoise(vec2 p, float cell, float n, uint salt) {
     float a = v00 + (v10 - v00) * u.x, b = v01 + (v11 - v01) * u.x;
     return a + (b - a) * u.y;
 }
-float terrainHeight(vec2 p) {
+float terrainHeight(vec2 p, float dist) {
     float h = 0.0;
 )";
         char line[256];
         for (int o = 0; o < NUM_OCTAVES; o++) {
-            std::snprintf(line, sizeof line, "    h += %.6f * (2.0 * valueNoise(p, %.6f, %.6f, uSalt[%d]) - 1.0);\n",
-                          OCTAVES[o].amp, OCTAVES[o].cell, PERIOD / OCTAVES[o].cell, o);
+            const octave &oc = OCTAVES[o];
+            if (oc.fadeTo > 0.0)
+                std::snprintf(line, sizeof line, "    if (dist < %.1f) h += %.6f * (1.0 - smoothstep(%.1f, %.1f, dist)) * (2.0 * valueNoise(p, %.6f, %.6f, uSalt[%d]) - 1.0);\n",
+                              oc.fadeTo, oc.amp, oc.fadeFrom, oc.fadeTo, oc.cell, PERIOD / oc.cell, o);
+            else
+                std::snprintf(line, sizeof line, "    h += %.6f * (2.0 * valueNoise(p, %.6f, %.6f, uSalt[%d]) - 1.0);\n",
+                              oc.amp, oc.cell, PERIOD / oc.cell, o);
             s += line;
         }
         s += "    return h;\n}\n";

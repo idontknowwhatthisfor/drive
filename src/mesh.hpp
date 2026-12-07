@@ -73,11 +73,40 @@ public:
         glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, nullptr);
         glBindVertexArray(0);
     }
+    // per-instance data for drawInstanced: `floats` per instance, as attribute 3 (the first four, a
+    // vec4) and 4 (the fifth, if any), advancing once per instance
+    void instances(const std::vector<float> &data, int floats) {
+        if (!vao) return;
+        glBindVertexArray(vao);
+        if (!instanceVbo) glGenBuffers(1, &instanceVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, instanceVbo);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(data.size() * sizeof(float)), data.data(), GL_DYNAMIC_DRAW);
+        const auto stride = static_cast<GLsizei>(floats * static_cast<int>(sizeof(float)));
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride, nullptr);
+        glVertexAttribDivisor(3, 1);
+        if (floats > 4) {
+            glEnableVertexAttribArray(4);
+            glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void *>(4 * sizeof(float)));
+            glVertexAttribDivisor(4, 1);
+        }
+        glBindVertexArray(0);
+        instanceCount = static_cast<GLsizei>(data.size() / static_cast<std::size_t>(floats));
+    }
+    void drawInstanced() const {
+        if (!instanceCount) return;
+        glBindVertexArray(vao);
+        glDrawElementsInstanced(GL_TRIANGLES, count, GL_UNSIGNED_INT, nullptr, instanceCount);
+        glBindVertexArray(0);
+    }
 
 private:
-    GLuint vao = 0, vbo = 0, ibo = 0;
-    GLsizei count = 0;
+    GLuint vao = 0, vbo = 0, ibo = 0, instanceVbo = 0;
+    GLsizei count = 0, instanceCount = 0;
     void release() {
+        if (instanceVbo) glDeleteBuffers(1, &instanceVbo);
+        instanceVbo = 0;
+        instanceCount = 0;
         if (ibo) glDeleteBuffers(1, &ibo);
         if (vbo) glDeleteBuffers(1, &vbo);
         if (vao) glDeleteVertexArrays(1, &vao);

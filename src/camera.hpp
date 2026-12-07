@@ -4,7 +4,7 @@
 #pragma once
 #include "mathx.hpp"
 #include "renderer.hpp"
-#include "noise.hpp"
+#include <functional>
 
 class chaseCamera {
 public:
@@ -19,8 +19,9 @@ public:
     void snap(float carYaw) { yaw = carYaw; }
 
     // car: world position (ground under the car's middle), heading, speed (m/s); dt: frame time (s)
-    // land: the camera is kept clearAbove m over it
-    frameView update(dvec3 car, float carYaw, double speed, float dt, float aspect, const terrain::field &land) {
+    // groundAt(x, z): the ground's height in the world, which the camera keeps clearAbove m over
+    frameView update(dvec3 car, float carYaw, double speed, float dt, float aspect,
+                     const std::function<double(double, double)> &groundAt) {
         // swing towards the car's heading the short way round
         float d = std::remainder(carYaw - yaw, 2.f * PI);
         yaw += d * (1.f - std::exp(-dt / yawLag));
@@ -32,7 +33,7 @@ public:
         vec3 c = toFloat(car - v.origin);
         vec3 back = headingDir(yaw) * -1.f, ahead = headingDir(carYaw);
         v.eye = c + back * distance + vec3{0.f, height, 0.f};
-        double ground = land.height(v.origin.x + v.eye.x, v.origin.z + v.eye.z);
+        double ground = groundAt(v.origin.x + v.eye.x, v.origin.z + v.eye.z);
         v.eye.y = std::max(v.eye.y, static_cast<float>(ground - v.origin.y) + clearAbove);
         vec3 target = c + ahead * lookAhead + vec3{0.f, lookHeight, 0.f};
 

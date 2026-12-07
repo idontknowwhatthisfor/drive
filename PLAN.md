@@ -41,11 +41,12 @@ drive/
   drive.cpp           main: options, window, the main loop
   src/
     gl.hpp            GL 3.3 core from the platform headers (no loader), shader/buffer helpers
-    renderer.hpp      camera, shaders (lit + fog), instanced draws, sky, shadow map (later)
-    noise.hpp         seeded value/simplex noise, fbm
-    road.hpp          road spline, chunk streaming, road meshes, closest-point queries
-    terrain.hpp       heightfield tiles around the car, flattened along the road
-    scenery.hpp       trees, rocks, posts: seeded placement, instanced
+    renderer.hpp      shaders (lit + fog), sky, ground grid, corridor map, instanced scenery, shadow map (later)
+    camera.hpp        the chase camera
+    noise.hpp         the land's height: integer-hashed value noise, in C++ and GLSL
+    road.hpp          curvature profile, smoothed height, corridor, chunk streaming, road meshes and
+                      posts, closest-point queries
+    scenery.hpp       tree and rock meshes; seeded placement per tile (drawn instanced)
     car.hpp           chassis model: position, heading, yaw rate, slip; ties to engineSim
     carmesh.hpp       a simple low-poly body and wheels (procedural, no external assets)
     hud.hpp           speed, rpm, gear, engine name (text with the existing SpaceMono font)
@@ -100,11 +101,11 @@ integrates clutch, gears, wheel inertia, rolling and air resistance. `car.hpp` a
   and the HUD (phase 5) draws its own text: a glyph atlas from SpaceMono with `sf::Font`, or
   stb_truetype.
 
-### Changes needed in engine_simulator (small, separate commits there)
+### Changes in engine_simulator (small, separate commits there)
 
-1. **An extra resisting force on `drivetrain`** (phase 3): `double extraResist = 0.0; // N, set by a
-   host` added to the road-load sum. Zero by default, so engine_sim is unchanged; `regress.sh` must
-   still pass.
+1. **An extra resisting force on `drivetrain`** (phase 3, made): `double extraResist = 0.0;`, N
+   against the motion, added to the road-load sum with the rolling resistance's sign. Zero in
+   engine_sim, so it is unchanged (`regress.sh`).
 
 ## Phases
 
@@ -163,23 +164,68 @@ Each phase ends with something runnable.
 - `--trace`: one line per simulated second (speed, rpm, gear, grade, radius). At 35 % throttle the
   inline-4 drops from 5th to 4th on a 5 % climb and loses speed; it gains it back downhill.
 
-### Phase 3: steering and the chassis
-- `car.hpp` as described above; input: A/D or ←/→ with speed-dependent rate and return-to-centre,
-  W/S throttle and brake, C clutch, E/Q shifts, Z automatic/manual (engine_sim's keys where they
-  exist, so they feel the same).
-- Ground contact from the road where on it (`closest()`), from the land (`terrain::field`) where off it.
-- The engine_simulator change (`extraResist`) for cornering drag and off-road rolling resistance.
-- Reset key (R): back on the road at the nearest centre line, heading along it, gear kept.
-- **Done when:** the car can be driven around curves at speed, runs wide when pushed, slows on grass.
+### Phase 3: steering and the chassis (done)
+- `src/car.hpp` (`chassis`): engine_sim keeps the speed along the heading (`drive.v`); the chassis adds
+  the steering, sideslip, yaw rate and position, stepped at 1 kHz inside the 40 kHz engine loop.
+- Bicycle model: kinematic below 3 m/s and in reverse, dynamic above 6 m/s, blended between.
+  Tyres: a magic-formula curve per axle (cornering stiffness 16 N/rad per N of load, peaking at
+  about 11 degrees of slip and falling off past it), grip by surface: asphalt 1.0, gravel shoulder
+  0.70, grass 0.55.
+- Steering: A/D or the arrows, eased in at 2.5/s and back at 4/s; the lock shrinks with speed
+  (0.6 rad / (1 + u^2 / 60)), so full lock is about the grip limit at any speed.
+- Cornering costs speed: the steered front tyres' drag and the sideslip term (m v r), plus extra
+  rolling resistance on gravel (0.02) and grass (0.07), go to engine_sim as `drive.extraResist`.
+- Ground contact from the road (its own surface across the lanes and shoulders) and the land beyond:
+  height, pitch and bank from the wheels' positions, `drive.grade` along the heading. The body leans
+  (nose up accelerating, rolled out in corners) and the front wheels steer.
+- Keys: R puts the car back in the right-hand lane at the nearest point, heading along the road, speed
+  kept; Backspace restarts the engine; P toggles the autosteer.
+- Autosteer (P, `--autosteer`): pure pursuit of a point in the right-hand lane 10-60 m ahead, and a
+  curve speed limit (it lifts and brakes for curves within braking distance, at 0.55 g). For scripted
+  runs, and a rest at the wheel.
+- Scripted runs: `--steer x` holds the input; `--trace-period s`.
+- Checked: autosteer drives the RS 3 for 3 minutes (8.3 km, up to 220 km/h) without leaving the
+  asphalt (at most 2.98 m from the centre, sideslip under 3 degrees). Without the speed limit it ran
+  into a 180 m curve at 141 km/h, held about 0.96 g, slid out onto the grass and spun, as it should.
+  Full lock at walking pace: 8-10 m circles at 7-8 m/s^2 on asphalt, about 5 on grass.
+- engine_simulator: `drivetrain::extraResist` (N against the motion, 0 there); `regress.sh` checked.
 
-### Phase 4: terrain and scenery
-- The ground grid and the land's height exist (phase 2). Add: more detail in the height (smaller
-  octaves), a corridor along the road where the land is eased towards the road's own height (cut and
-  fill banks), so the road can take its own smoother vertical line instead of every bump.
-- Colour by height and slope (grass, rock, sand near low ground), done in the shader.
-- Scenery from seeded placement per tile, kept off the road corridor: low-poly trees and rocks drawn
-  with instancing; roadside posts every 50 m.
-- **Done when:** a long drive shows varied, continuous landscape with no seams or pop-in near the car.
+### Phase 4: terrain and scenery (done)
+- **Finer land:** two more octaves (48 m / 0.65 m, 16 m / 0.12 m). The GPU fades them out with
+  distance (from 250-500 m and 60-120 m), where the ground grid is too coarse for them; nearer, GPU
+  and C++ heights still agree exactly.
+- **The road's own height:** the land along the centre line, averaged over 200 m either way (triangle
+  weights), computed as the road streams (positions are generated 200 m ahead of the heights). It
+  rides over the small bumps: grades at most 9 % over 11 seeds (was 10 %), cut and fill up to ~2 m.
+- **The corridor:** the ground is the road's level out to 10 m from the centre line (a flat verge past
+  the shoulder), then a bank back to the land, 1 in 2.5 at most, 6-48 m wide. The same function in
+  C++ (`road::groundHeight`, `road::corridor`) and GLSL; the car, the camera and the road mesh use it.
+- **The corridor map:** the GPU cannot search the road, so the road's level and the distance from it
+  are drawn from above into a 1536 x 1536 RG32F texture (4 m texels, 6 km across) around the camera,
+  the nearer road winning where strips overlap. Redrawn only when the road's meshed stretch changes
+  (every 200 m) or the map's 256 m-snapped centre moves. The ground and the scenery read it.
+- **Colour** in the ground shader: grass, lusher and then sandy in the low ground, drier and then rocky
+  on the high ground (with a slow noise breaking the bands up), bare earth and rock on steep banks, and
+  a mown verge along the road.
+- **Scenery** (`src/scenery.hpp`): conifers (on the higher ground), broadleaf trees (on the lower),
+  rocks. One candidate per 12 m cell (rocks 24 m), kept by a slow "woods" noise (2.5 % in the open, 80 %
+  in woods), placed, sized, turned and tinted from a hash of the cell, so it is the same every time.
+  Placed on the CPU per 144 m tile and cached (a 128 m camera step costs under 1 ms; the first fill is
+  ~11 ms at load); drawn instanced, the vertex shader standing each on the ground and dropping those
+  within 14 m of the road. Trees out to 1.3 km (shrinking away over the last 18 %), simpler meshes
+  past 250 m; rocks out to 700 m.
+  (Placement first ran wholly in the vertex shader, one candidate per instance: 47,000 per tree kind
+  missed 120 Hz; the CPU now sends only the trees that exist.)
+- **Posts** every 50 m either side, 0.8 m out from the shoulder, white with a dark band and an amber
+  reflector, built into the road chunks.
+- Checked: `--selftest` adds corridor checks (the verge at the road's level, the land beyond the
+  corridor, no steps across it) and passes for 11 seeds. Autosteer drives the RS 3 for 3 minutes
+  (9.5 km, up to 272 km/h) without leaving the asphalt. Frames: 1.7-2.4 ms average including the
+  engine (scripted runs, unsynced), and 120 Hz on screen.
+- Not done: the road is dropped 400 m behind the car and the corridor with it, so the land there
+  goes back to its own height; nothing shows it from the chase camera, but a free camera (phase 5)
+  needs BEHIND raised. Far away (past ~1 km) the coarse ground grid can still cover the road in places
+  where it cuts through a rise; fog hides most of it.
 
 ### Phase 5: car, camera, sound, HUD
 - A procedural low-poly car body sized from the engine type (sports car or saloon proportions), and
@@ -217,7 +263,7 @@ Each phase ends with something runnable.
 
 ## Testing
 
-- `drive --selftest`: the road generator (exists, phase 2); later also the terrain corridor.
+- `drive --selftest`: the road generator (phase 2) and the terrain corridor (phase 4).
 - `drive --bench <seconds>`: headless, drives a scripted throttle/steer along the road and prints
   frame-time and physics-time stats.
 - Screenshot mode like engine_sim's (`--screenshot`, `--frames`) for visual checks of the world.
