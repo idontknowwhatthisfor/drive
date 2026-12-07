@@ -2,7 +2,8 @@
 // car's heading (drive.v: clutch, gears, wheels, rolling and air resistance, grade); this adds what is
 // sideways and where the car is:
 //
-// - steering from a smoothed input, the lock reduced with speed so full lock is about the grip limit;
+// - steering from a smoothed input, the lock reduced with speed so full lock is about the grip limit,
+//   with more allowed countersteering a slide;
 // - a bicycle model at every speed: sideslip and yaw rate from the two axles' tyre forces;
 // - tyres: a simple magic-formula curve, linear at small slip, peaking at the surface's grip
 //   (asphalt, gravel shoulder, grass) and falling off past it;
@@ -41,7 +42,8 @@ struct chassisParams {
     double shapeC = 1.35;            // magic formula shape: how much it falls off past the peak
     double steerLock = 0.60;         // rad at the front wheels, standing still
     double lockSpeed2 = 60.0;        // (m/s)^2: lock = steerLock / (1 + u^2 / lockSpeed2)
-    double steerRate = 2.5, steerReturn = 4.0;  // input travel per s towards a key, back to centre
+    double steerRate = 5.0, steerReturn = 7.0;  // input travel per s towards a key, back to centre
+    double steerReverse = 10.0;      // ... and from one side to the other (quick enough to catch a slide)
     double relax = 0.5;              // m: the tyres' relaxation length
     double settleBelow = 3.0;        // m/s: the low-speed damper fades out by this speed
     static double grip(surface s) { return s == surface::asphalt ? 1.0 : s == surface::gravel ? 0.70 : 0.55; }
@@ -96,10 +98,16 @@ public:
         ground = off <= road::LANE ? surface::asphalt : off <= road::LANE + road::SHOULDER ? surface::gravel : surface::grass;
         const double mu = chassisParams::grip(ground) * P.gripScale;
 
-        // steering: the input eases towards the key (or back to centre), the lock shrinks with speed
-        double rate = std::fabs(input) > std::fabs(steerIn) || input * steerIn < 0.0 ? P.steerRate : P.steerReturn;
+        // steering: the input eases towards the key (fastest when it changes sides), back to centre
+        // when let go; the lock shrinks with speed. Countersteering (towards the way the front of the
+        // car is sliding) it may go further, as far as that slide's angle (and the full lock), so the
+        // front wheels can be pointed where the car is going and a slide caught
+        double rate = input * steerIn < 0.0 ? P.steerReverse : std::fabs(input) > std::fabs(steerIn) ? P.steerRate : P.steerReturn;
         steerIn += std::clamp(input - steerIn, -rate * dt, rate * dt);
-        steer = steerIn * lockAt(u);
+        const double frontTravel = std::atan2(vLat + P.a * yawRate, std::max(std::fabs(u), 1.0));  // > 0: moving to the left
+        double lock = lockAt(u);
+        if (steerIn * frontTravel > 0.0) lock = std::min(P.steerLock, lock + std::fabs(frontTravel));
+        steer = steerIn * lock;
 
         // the bicycle: slip angles, tyre forces, sideslip and yaw rate
         const double Iz = mass * P.a * P.b;

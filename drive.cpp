@@ -71,6 +71,7 @@ struct options {
     bool menu = false;         // scripted runs: open the engine picker
     bool reverse = false;      // scripted runs: select reverse at the start
     double lift = -1.0;        // scripted runs: let go of the throttle after this many s (--throttle)
+    double steerAfter = -1.0, steerThen = 0.0;  // scripted runs: after this many s, hold the steering here
 };
 
 const char *SOUND_MODES[] = {"mono", "stereo", "muted"};
@@ -80,7 +81,7 @@ void usage(std::FILE *out) {
                  "usage: drive [--engine-type id] [--variant name] [--engine-sim dir] [--mute] [--start] [--frames n]\n             [--throttle 0..1] [--screenshot file.png] [--seed n] [--trace] [--trace-period s]\n             [--autosteer] [--steer -1..1] [--camera chase|bonnet|orbit]\n"
                  "             [--units metric|imperial] [--sound mono|stereo] [--no-hud]\n"
                  "             [--no-tc] [--time hh:mm] [--day-minutes m] [--no-shadows] [--no-settings]\n"
-                 "             [--then id[:variant]] [--menu] [--reverse] [--lift s]   (scripted: change engine halfway, show the picker, R)\n"
+                 "             [--then id[:variant]] [--menu] [--reverse] [--lift s] [--steer-after s x]   (scripted: change engine halfway, show the picker, R)\n"
                  "       drive --list | --selftest [--seed n]\n"
                  "keys:  W throttle   S brake   A/D steer (or the arrows)   Space starter\n"
                  "       C clutch   E/Q gear up/down   T automatic/manual   Z sport (auto) or NORMAL/DCT (manual)\n"
@@ -168,6 +169,10 @@ options parseArgs(int argc, char **argv, options o = {}) {
         else if (a == "--menu") o.menu = true;
         else if (a == "--reverse") o.reverse = true;
         else if (a == "--lift") o.lift = std::stod(next());
+        else if (a == "--steer-after") {
+            o.steerAfter = std::stod(next());
+            o.steerThen = std::clamp(std::stod(next()), -1.0, 1.0);
+        }
         else if (a == "--help" || a == "-h") {
             usage(stdout);
             std::exit(0);
@@ -637,7 +642,7 @@ int main(int argc, char **argv) {
             if (std::fabs(body.slipRear) > 0.12 && sim.drive.v > 8.0) sim.pedalTarget = std::min(sim.pedalTarget, 0.3);
             if (sim.drive.v > allowed + 0.5) sim.drive.brake = true;
         } else if (std::fabs(opt.steer) <= 1.0) {
-            steerInput = opt.steer;
+            steerInput = opt.steerAfter >= 0.0 && runTime >= opt.steerAfter ? opt.steerThen : opt.steer;
         } else {
             steerInput = (held(K::A) || held(K::Left) ? 1.0 : 0.0) - (held(K::D) || held(K::Right) ? 1.0 : 0.0);
         }

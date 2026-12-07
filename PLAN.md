@@ -182,7 +182,7 @@ Each phase ends with something runnable.
   Tyres: a magic-formula curve per axle (cornering stiffness 16 N/rad per N of load, peaking at
   about 11 degrees of slip and falling off past it), grip by surface: asphalt 1.0, gravel shoulder
   0.70, grass 0.55.
-- Steering: A/D or the arrows, eased in at 2.5/s and back at 4/s; the lock shrinks with speed
+- Steering: A/D or the arrows, eased in at 2.5/s and back at 4/s (quicker since, see phase 6); the lock shrinks with speed
   (0.6 rad / (1 + u^2 / 60)), so full lock is about the grip limit at any speed.
 - Cornering costs speed: the steered front tyres' drag and the sideslip term (m v r), plus extra
   rolling resistance on gravel (0.02) and grass (0.07), go to engine_sim as `drive.extraResist`.
@@ -315,6 +315,15 @@ Each phase ends with something runnable.
   rolling lets go of a slide's deflection within about 2 s (relaxation floor 0.25 m/s), so a stopped
   car does not creep round. The HUD's speed is now over the ground (along and across). `--lift s`
   lets go of a scripted throttle; the trace adds the yaw rate and the sideways speed.
+- **Steering quick enough to catch a slide**: the input moves towards a key at 5/s (was 2.5), from
+  one side to the other at 10/s (full left to full right in 0.2 s), back to centre at 7/s (was 4).
+  And countersteering (towards the way the front of the car is sliding) the lock may go past the
+  speed's limit by as much as the front's slide angle, up to the full 0.6 rad, so the front wheels
+  can be pointed where the car is going. Checked: the LaFerrari's power-on slide, countersteered
+  as it starts, stops rotating within 0.4 s and stays on the asphalt (the wheels reach 34 degrees
+  in 0.3 s; the speed's limit alone would have allowed about 7); the eight-car autosteer check is
+  all on the asphalt (the Agera R no longer brushes the gravel). `--steer-after s x` changes a
+  scripted steering hold.
 - **Traction control** (X; on by default; `--no-tc`): a fuel trim (engine_simulator change 3), so
   the gearbox still reads your pedal. It holds the slip near 8 %, less while cornering and less again
   once the car slides (stability control's job), proportional and integral, the slip seen over at
