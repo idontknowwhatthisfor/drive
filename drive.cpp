@@ -781,26 +781,49 @@ int main(int argc, char **argv) {
         }
         ren.begin(view, rd);
         for (const road::chunk &c : rd.meshes()) ren.drawRoad(c.mesh, translate(toFloat(c.anchor - view.origin)));
-        // the car's shadow: a flat dark box the size of the car on the ground under it, moved away from
-        // the sun by how far it would throw the body's middle (at most a body's length), darker in
-        // sunshine, faint without it
+        // the car's shadow: a simple flat shape on the ground. The car taken as a box, its shadow
+        // reaches from its footprint to that footprint thrown away from the sun by the roof's height
+        // (longer the lower the sun, at most 2.5 car lengths): the outline round both. Darker in
+        // sunshine; at night (no sun) just the footprint, faint
         {
             const vec3 sun = ren.air.sunDir;
             const float sunUp = std::clamp(std::max({ren.air.sunColour.x, ren.air.sunColour.y, ren.air.sunColour.z}), 0.f, 1.f);
-            float throwLen = sun.y > 0.05f ? std::min(0.5f * shape.height / sun.y * std::sqrt(1.f - sun.y * sun.y), shape.length) : 0.f;
+            const float roof = shape.height * 0.9f;
+            float throwLen = sun.y > 0.03f ? std::min(roof / sun.y * std::sqrt(1.f - sun.y * sun.y), 2.5f * shape.length) : 0.f;
             vec3 flat = std::hypot(sun.x, sun.z) > 1e-4f ? normalize(vec3{sun.x, 0.f, sun.z}) : vec3{0.f, 0.f, 0.f};
-            const vec3 shift = flat * (-throwLen * sunUp);
+            const double sx = -flat.x * throwLen * sunUp, sz = -flat.z * throwLen * sunUp;
             const double c = std::cos(body.yaw), sn = std::sin(body.yaw);
             const float hw = shape.width * 0.5f + 0.05f, fz = shape.frontZ() - 0.05f, rz = shape.frontZ() + shape.length + 0.05f;
             const vec3 local[4] = {{-hw, 0.f, fz}, {hw, 0.f, fz}, {hw, 0.f, rz}, {-hw, 0.f, rz}};
-            vec3 corner[4];
+            // the footprint and its throw in world (x, z): car space x along (cos, 0, -sin), z along (sin, 0, cos)
+            std::vector<std::pair<double, double>> pts;
             for (int k = 0; k < 4; k++) {
-                // car space to world (x along (cos, 0, -sin), z along (sin, 0, cos)), then the throw
-                double wx = body.x + local[k].x * c + local[k].z * sn + shift.x, wz = body.z - local[k].x * sn + local[k].z * c + shift.z;
-                double wy = rd.groundHeight(wx, wz, body.s, 20.0) + road::liftAt(rd.closest(wx, wz, body.s, 20.0).lateral) + 0.02;
-                corner[k] = toFloat(dvec3{wx, wy, wz} - view.origin);
+                double wx = body.x + local[k].x * c + local[k].z * sn, wz = body.z - local[k].x * sn + local[k].z * c;
+                pts.push_back({wx, wz});
+                pts.push_back({wx + sx, wz + sz});
             }
-            ren.drawGroundBox(corner, 0.25f + 0.30f * sunUp);
+            // the outline round them (monotone chain convex hull)
+            std::sort(pts.begin(), pts.end());
+            auto cross2 = [](const auto &o, const auto &a, const auto &b) {
+                return (a.first - o.first) * (b.second - o.second) - (a.second - o.second) * (b.first - o.first);
+            };
+            std::vector<std::pair<double, double>> hull;
+            for (int pass = 0; pass < 2; pass++) {
+                const std::size_t base = hull.size();
+                for (std::size_t i = 0; i < pts.size(); i++) {
+                    const auto &p = pass == 0 ? pts[i] : pts[pts.size() - 1 - i];
+                    while (hull.size() >= base + 2 && cross2(hull[hull.size() - 2], hull.back(), p) <= 0.0) hull.pop_back();
+                    hull.push_back(p);
+                }
+                hull.pop_back();  // each half's last point starts the other
+            }
+            std::vector<vec3> outline;
+            for (const auto &[wx, wz] : hull) {
+                roadPoint rp = rd.closest(wx, wz, body.s, 30.0);
+                double wy = rp.y + 0.02;  // the ground (or road) there, just above it
+                outline.push_back(toFloat(dvec3{wx, wy, wz} - view.origin));
+            }
+            ren.drawGroundShape(outline, 0.25f + 0.30f * sunUp);
         }
         drawCar();
         if (showHud) {

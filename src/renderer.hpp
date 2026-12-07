@@ -4,8 +4,8 @@
 //
 // Shadows: one map of what is near the camera seen from the sun (an orthographic box SHADOW_HALF m
 // either way, centred a little ahead of the camera and moved in whole texels so its edges do not
-// crawl), with the trees and rocks and the posts in it (the car has a simple box of its own,
-// drawGroundBox); everything lit reads it with a 4-tap
+// crawl), with the trees and rocks and the posts in it (the car has a simple shape of its own,
+// drawGroundShape); everything lit reads it with a 4-tap
 // filtered comparison.
 //
 // The ground is the land eased to the road (road.hpp's corridor). The GPU cannot search the road for
@@ -566,25 +566,27 @@ void main() { colour = vec4(0.0, 0.0, 0.0, uAlpha); })", "ground box");
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
 
-    // a flat dark box on the ground (the car's shadow): four corners, render-relative, in order round
-    // it, darkening what is under it by `alpha` (blended, no depth writes, pulled forward past the road)
-    void drawGroundBox(const vec3 (&corner)[4], float alpha) {
-        if (alpha <= 0.f) return;
-        const float v[] = {corner[0].x, corner[0].y, corner[0].z, corner[1].x, corner[1].y, corner[1].z, corner[2].x, corner[2].y, corner[2].z,
-                           corner[0].x, corner[0].y, corner[0].z, corner[2].x, corner[2].y, corner[2].z, corner[3].x, corner[3].y, corner[3].z};
+    // a flat dark shape on the ground (the car's shadow): a convex outline, render-relative, in order
+    // round it, darkening what is under it by `alpha` (blended, no depth writes, pulled forward past
+    // the road)
+    void drawGroundShape(const std::vector<vec3> &outline, float alpha) {
+        if (alpha <= 0.f || outline.size() < 3) return;
+        std::vector<float> v;
+        for (std::size_t k = 1; k + 1 < outline.size(); k++)  // a fan from the first corner
+            for (const vec3 &p : {outline[0], outline[k], outline[k + 1]}) v.insert(v.end(), {p.x, p.y, p.z});
         glUseProgram(boxProg);
         glUniformMatrix4fv(glGetUniformLocation(boxProg, "uViewProj"), 1, GL_FALSE, view.viewProj.m.data());
         glUniform1f(glGetUniformLocation(boxProg, "uAlpha"), alpha);
         glBindVertexArray(boxVao);
         glBindBuffer(GL_ARRAY_BUFFER, boxVbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STREAM_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(v.size() * sizeof(float)), v.data(), GL_STREAM_DRAW);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(-2.f, -8.f);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(v.size() / 3));
         glDisable(GL_POLYGON_OFFSET_FILL);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);

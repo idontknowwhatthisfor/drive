@@ -334,9 +334,11 @@ Each phase ends with something runnable.
 - **Shadows** (G; `--no-shadows`): one 2048 x 2048 map of the sun's view of a 150 m box ahead of the
   camera, moved in whole texels; the near trees and rocks and the posts cast; everything lit reads it
   with a 4-tap filtered comparison, fading out at the box's edges. Off at night. The car's own shadow
-  is a flat dark box the size of the car on the ground under it (`drawGroundBox`), moved away from
-  the sun by how far it throws the body's middle (at most a body's length): 55 % dark in sunshine,
-  25 % at night.
+  is a simple flat shape (`drawGroundShape`): the car taken as a box, the outline round its footprint
+  and that footprint thrown away from the sun by the roof's height (longer the lower the sun, at
+  most 2.5 car lengths), so it always joins the car; each corner on the ground or road under it.
+  55 % dark in sunshine; at night just the footprint, 25 %. (First it was the footprint moved by
+  half the body's throw, which left a low sun's shadow a car length away from the car.)
 - **Engine picker** (Tab): every car engine and its versions; up/down and Enter. The new engine,
   its car and its sound are built where the car stands; the car stops and the engine cranks itself.
   `--then id[:variant]` does it halfway through a scripted run, `--menu` shows the picker.
