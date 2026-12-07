@@ -1,0 +1,260 @@
+// the car: a procedural low-poly body, its shape picked from the engine it carries (a hatchback for
+// the small inline-4, a saloon, a front-engined coupe, a mid-engined supercar, an open-wheeler), and
+// four wheels that spin, steer and ride the ground on visual suspension. No external assets.
+//
+// Car space: x right, y up, -z forward, origin on the ground at the middle of the wheelbase.
+//
+// The body is lofted through a few cross-sections along its length: each a hexagon from the sills up
+// the sides to the belt line, then in to the roof (the cabin) or the bonnet and deck. Side faces above
+// the belt line are glass where the section has a cabin, top faces where they slope steeply (the
+// windscreen and rear window).
+#pragma once
+#include "mesh.hpp"
+#include "renderer.hpp"
+#include "scenery.hpp"  // scenery::outward
+#include <src/engine_type.hpp>  // engine_sim's
+#include <string>
+
+enum class bodyStyle { hatch, saloon, coupe, supercar, openWheel };
+
+struct carShape {
+    bodyStyle style = bodyStyle::saloon;
+    const char *styleName = "saloon";
+    float length = 4.45f, width = 1.80f, height = 1.42f;
+    float wheelbase = 2.63f, track = 1.55f, wheelRadius = 0.32f, wheelWidth = 0.24f;
+    float frontShare = 0.55f;  // of the overhangs, the front's
+    bool midEngine = false;
+    vec3 paint = {0.55f, 0.06f, 0.04f};
+    // cross-sections: where along the body (0 nose .. 1 tail), half-width (of width / 2), sill height
+    // (m), belt and roof heights (of height), the cabin's or deck's half-width (of width / 2)
+    struct station {
+        float t, w, sill, belt, roof, cabin;
+    };
+    std::vector<station> stations;
+    int screenBase = 2;  // the station at the windscreen's foot (for the bonnet camera)
+
+    float frontZ() const { return -wheelbase * 0.5f - (length - wheelbase) * frontShare; }
+    float zAt(float t) const { return frontZ() + t * length; }
+
+    // where the engine sits, and the sound sources (car space, m)
+    vec3 enginePos() const {
+        if (style == bodyStyle::openWheel) return {0.f, 0.32f, 0.55f};
+        if (midEngine) return {0.f, 0.48f, wheelbase * 0.5f - 0.85f};
+        return {0.f, 0.62f, -wheelbase * 0.5f + 0.15f};
+    }
+    vec3 tailpipe() const {
+        float zt = zAt(1.f);
+        if (style == bodyStyle::openWheel) return {0.f, 0.48f, zt - 0.10f};
+        return {0.25f, std::max(0.22f, stations.back().sill + 0.02f), zt + 0.02f};
+    }
+    // the bonnet camera: just above the bonnet at the windscreen's foot, on the centre line
+    vec3 bonnetEye() const {
+        const station &s = stations[static_cast<std::size_t>(screenBase)];
+        return {0.f, s.roof * height + 0.30f, zAt(s.t) + 0.15f};
+    }
+};
+
+// the body that goes with an engine: by its id, else from its drag area
+inline carShape shapeFor(const engineType &t, const drivetrainParams &d) {
+    std::string id = t.id;
+    auto is = [&](const char *p) { return id.rfind(p, 0) == 0; };
+    carShape c;
+    if (is("inline4")) c.style = bodyStyle::hatch;
+    else if (is("rs3")) c.style = bodyStyle::saloon;
+    else if (is("mustang") || is("rb26") || is("lfa")) c.style = bodyStyle::coupe;
+    else if (is("laferrari") || is("agera")) c.style = bodyStyle::supercar;
+    else if (is("ca2006")) c.style = bodyStyle::openWheel;
+    else c.style = d.cdA > 1.0 ? bodyStyle::openWheel : d.cdA < 0.62 ? bodyStyle::supercar : bodyStyle::saloon;
+    c.wheelRadius = static_cast<float>(d.wheelRadius);
+
+    switch (c.style) {
+    case bodyStyle::hatch:
+        c.styleName = "hatchback";
+        c.length = 4.00f, c.width = 1.70f, c.height = 1.52f, c.wheelbase = 2.53f, c.wheelWidth = 0.20f, c.frontShare = 0.58f;
+        c.stations = {{0.00f, .86f, .30f, .26f, .29f, .80f}, {0.05f, .97f, .22f, .31f, .34f, .90f}, {0.24f, 1.f, .20f, .40f, .43f, .92f},
+                      {0.47f, 1.f, .20f, .43f, 1.f, .80f},   {0.86f, 1.f, .20f, .45f, .97f, .80f},  {0.97f, .98f, .24f, .43f, .78f, .84f},
+                      {1.00f, .93f, .32f, .38f, .64f, .84f}};
+        c.paint = {0.05f, 0.18f, 0.45f};
+        break;
+    case bodyStyle::saloon:
+        c.styleName = "saloon";
+        c.length = 4.45f, c.width = 1.80f, c.height = 1.42f, c.wheelbase = 2.63f, c.wheelWidth = 0.24f, c.frontShare = 0.60f;
+        c.stations = {{0.00f, .85f, .30f, .30f, .33f, .80f}, {0.05f, .97f, .22f, .36f, .40f, .90f}, {0.27f, 1.f, .20f, .44f, .48f, .92f},
+                      {0.46f, 1.f, .20f, .46f, 1.f, .78f},   {0.72f, 1.f, .20f, .48f, .98f, .78f},  {0.86f, 1.f, .21f, .49f, .53f, .90f},
+                      {0.97f, .98f, .24f, .48f, .53f, .90f}, {1.00f, .92f, .32f, .42f, .46f, .86f}};
+        c.paint = {0.48f, 0.50f, 0.52f};
+        break;
+    case bodyStyle::coupe:
+        c.styleName = "coupe";
+        c.length = 4.70f, c.width = 1.88f, c.height = 1.33f, c.wheelbase = 2.72f, c.wheelWidth = 0.27f, c.frontShare = 0.55f;
+        c.stations = {{0.00f, .84f, .28f, .28f, .31f, .78f}, {0.05f, .96f, .20f, .34f, .38f, .88f}, {0.36f, 1.f, .18f, .45f, .49f, .90f},
+                      {0.54f, 1.f, .18f, .47f, 1.f, .74f},   {0.70f, 1.f, .18f, .49f, .97f, .74f},  {0.93f, .98f, .20f, .50f, .56f, .88f},
+                      {1.00f, .92f, .30f, .45f, .49f, .86f}};
+        c.paint = {0.75f, 0.42f, 0.03f};
+        break;
+    case bodyStyle::supercar:
+        c.styleName = "supercar";
+        c.length = 4.70f, c.width = 1.99f, c.height = 1.12f, c.wheelbase = 2.65f, c.wheelWidth = 0.30f, c.frontShare = 0.42f;
+        c.midEngine = true;
+        c.stations = {{0.00f, .80f, .20f, .27f, .29f, .70f}, {0.06f, .95f, .13f, .34f, .38f, .86f}, {0.25f, 1.f, .12f, .47f, .52f, .86f},
+                      {0.42f, 1.f, .12f, .52f, 1.f, .66f},   {0.58f, 1.f, .12f, .56f, .96f, .66f},  {0.80f, 1.f, .12f, .62f, .68f, .84f},
+                      {0.96f, .98f, .14f, .63f, .67f, .86f}, {1.00f, .94f, .22f, .57f, .61f, .86f}};
+        c.paint = {0.62f, 0.03f, 0.02f};
+        break;
+    case bodyStyle::openWheel:
+        c.styleName = "open-wheeler";
+        c.length = 4.80f, c.width = 1.80f, c.height = 0.95f, c.wheelbase = 3.10f, c.wheelWidth = 0.36f, c.frontShare = 0.62f;
+        c.midEngine = true;
+        c.stations = {{0.00f, .10f, .10f, .20f, .22f, .08f}, {0.22f, .20f, .09f, .34f, .38f, .16f}, {0.40f, .30f, .07f, .44f, .50f, .24f},
+                      {0.50f, .40f, .07f, .46f, .56f, .22f}, {0.62f, .80f, .07f, .44f, .52f, .56f}, {0.80f, .62f, .07f, .40f, .62f, .30f},
+                      {1.00f, .26f, .12f, .34f, .38f, .22f}};
+        c.screenBase = 2;
+        c.paint = {0.85f, 0.85f, 0.88f};
+        break;
+    }
+    // the tyres stand a little proud of the body (it has no wheel arches to show them in); the
+    // open-wheeler's stand clear of it
+    c.track = c.style == bodyStyle::openWheel ? 1.50f : c.width - 0.6f * c.wheelWidth;
+    return c;
+}
+
+class carModel {
+public:
+    carShape shape;
+
+    void init(const carShape &s) {
+        shape = s;
+        meshData b;
+        buildBody(b);
+        body.upload(b);
+        buildWheel();
+    }
+
+    // place: the body's model matrix (render-relative); wheels: each wheel's centre (render-relative,
+    // front left, front right, rear left, rear right) and the matrix that orients it (yaw and the
+    // ground's bank); roll: the wheels' spin angle; steer: the front wheels' angle (rad, > 0 left)
+    void draw(worldRenderer &ren, const mat4 &place, const vec3 (&wheelAt)[4], const mat4 &wheelTurn, float roll, float steer) const {
+        ren.drawMesh(body, place);
+        for (int k = 0; k < 4; k++) {
+            mat4 turn = k < 2 ? rotateY(steer) : identity();
+            ren.drawMesh(wheel, translate(wheelAt[k]) * wheelTurn * turn * rotateX(-roll));
+        }
+    }
+
+    // the wheels' centres in car space at rest
+    vec3 wheelMount(int k) const {
+        float x = shape.track * 0.5f * (k % 2 ? 1.f : -1.f), z = shape.wheelbase * 0.5f * (k < 2 ? -1.f : 1.f);
+        return {x, shape.wheelRadius, z};
+    }
+
+private:
+    gpuMesh body, wheel;
+
+    void buildBody(meshData &m) {
+        const carShape &c = shape;
+        const vec3 paint = c.paint, glass = {0.03f, 0.045f, 0.06f}, dark = {0.025f, 0.025f, 0.028f};
+        const vec3 lamp = {0.95f, 0.92f, 0.80f}, tail = {0.55f, 0.02f, 0.02f};
+        const bool open = c.style == bodyStyle::openWheel;
+        const float hw = c.width * 0.5f;
+        // a section's six corners, left sill round over the top to the right sill
+        auto ring = [&](const carShape::station &s, vec3 (&p)[6]) {
+            float z = c.zAt(s.t), w = s.w * hw, cw = s.cabin * hw, belt = s.belt * c.height, roof = s.roof * c.height;
+            p[0] = {-w * 0.92f, s.sill, z};  // the sills tucked in under the sides
+            p[1] = {-w, belt, z};
+            p[2] = {-cw, roof, z};
+            p[3] = {cw, roof, z};
+            p[4] = {w, belt, z};
+            p[5] = {w * 0.92f, s.sill, z};
+        };
+        auto cabin = [&](const carShape::station &s) { return !open && (s.roof - s.belt) * c.height > 0.25f; };
+        for (std::size_t i = 0; i + 1 < c.stations.size(); i++) {
+            const auto &sa = c.stations[i], &sb = c.stations[i + 1];
+            vec3 a[6], b[6];
+            ring(sa, a);
+            ring(sb, b);
+            vec3 inside = {0.f, (sa.sill + sa.belt * c.height) * 0.5f, (a[0].z + b[0].z) * 0.5f};
+            float dz = b[0].z - a[0].z;
+            float slope = std::fabs(sb.roof - sa.roof) * c.height / std::max(dz, 1e-3f);
+            bool screen = !open && slope > 0.3f && std::max(sa.roof, sb.roof) * c.height > std::max(sa.belt, sb.belt) * c.height + 0.2f;
+            for (int e = 0; e < 6; e++) {
+                int f = (e + 1) % 6;
+                vec3 col = paint;
+                if (e == 5) col = dark;                                               // the underside
+                else if ((e == 1 || e == 3) && cabin(sa) && cabin(sb)) col = glass;   // side windows
+                else if (e == 2 && screen) col = glass;                               // windscreen, rear window
+                else if ((e == 1 || e == 3) && screen) col = glass;                   // the screen's sides
+                scenery::outward(m, a[e], a[f], b[f], inside, col);
+                scenery::outward(m, a[e], b[f], b[e], inside, col);
+            }
+        }
+        // the end caps: the nose and the tail (fans from their centres)
+        for (bool front : {true, false}) {
+            const auto &s = front ? c.stations.front() : c.stations.back();
+            vec3 p[6];
+            ring(s, p);
+            vec3 mid = {0.f, (s.sill + s.roof * c.height) * 0.5f, p[0].z};
+            vec3 inside = mid + vec3{0.f, 0.f, front ? 0.5f : -0.5f};
+            for (int e = 0; e < 6; e++) scenery::outward(m, p[e], p[(e + 1) % 6], mid, inside, paint);
+        }
+        if (!open) {
+            // lamps: a pair of thin boxes on the nose and the tail, and a dark grille between the front ones
+            const auto &n = c.stations[1], &t = c.stations[c.stations.size() - 2];
+            float zf = c.zAt(c.stations[0].t), zt = c.zAt(c.stations.back().t);
+            float yf = (n.belt * c.height + n.sill) * 0.5f + 0.06f, yt = (t.belt * c.height + t.sill) * 0.5f + 0.08f;
+            for (float sx : {-1.f, 1.f}) {
+                float x0 = sx * hw * 0.55f, x1 = sx * hw * 0.85f;
+                m.box({std::min(x0, x1), yf, zf + 0.02f}, {std::max(x0, x1), yf + 0.07f, zf + 0.12f}, lamp);
+                m.box({std::min(x0, x1), yt, zt - 0.10f}, {std::max(x0, x1), yt + 0.08f, zt + 0.015f}, tail);
+            }
+            m.box({-hw * 0.42f, yf - 0.10f, zf - 0.005f}, {hw * 0.42f, yf + 0.02f, zf + 0.10f}, dark);
+            // bumpers: dark bands across the nose and the tail, low down
+            const auto &n0 = c.stations.front(), &t0 = c.stations.back();
+            m.box({-n0.w * hw, n0.sill + 0.02f, zf - 0.03f}, {n0.w * hw, n0.sill + 0.14f, zf + 0.15f}, dark);
+            m.box({-t0.w * hw, t0.sill + 0.02f, zt - 0.15f}, {t0.w * hw, t0.sill + 0.16f, zt + 0.03f}, dark);
+            // mirrors
+            const auto &s = c.stations[static_cast<std::size_t>(c.screenBase)];
+            float zm = c.zAt(s.t) + 0.25f, ym = s.belt * c.height + 0.10f;
+            for (float sx : {-1.f, 1.f}) {
+                float x0 = sx * hw, x1 = sx * (hw + 0.16f);
+                m.box({std::min(x0, x1), ym, zm}, {std::max(x0, x1), ym + 0.10f, zm + 0.12f}, paint);
+            }
+        } else {
+            // wings, the driver's helmet, the roll hoop
+            float zf = c.zAt(0.f), zt = c.zAt(1.f);
+            m.box({-0.85f, 0.08f, zf - 0.05f}, {0.85f, 0.13f, zf + 0.45f}, dark);
+            m.box({-0.86f, 0.08f, zf - 0.05f}, {-0.82f, 0.30f, zf + 0.45f}, paint);
+            m.box({0.82f, 0.08f, zf - 0.05f}, {0.86f, 0.30f, zf + 0.45f}, paint);
+            m.box({-0.48f, 0.80f, zt - 0.45f}, {0.48f, 0.84f, zt - 0.05f}, dark);
+            m.box({-0.48f, 0.88f, zt - 0.40f}, {0.48f, 0.91f, zt - 0.12f}, dark);
+            m.box({-0.50f, 0.30f, zt - 0.48f}, {-0.47f, 0.95f, zt - 0.02f}, paint);
+            m.box({0.47f, 0.30f, zt - 0.48f}, {0.50f, 0.95f, zt - 0.02f}, paint);
+            float zc = c.zAt(0.47f);
+            scenery::blob(m, {0.f, 0.60f, zc}, {0.14f, 0.14f, 0.16f}, [](int) { return 1.f; }, {0.9f, 0.75f, 0.05f});
+            m.box({-0.12f, 0.40f, zc + 0.22f}, {0.12f, 0.80f, zc + 0.36f}, dark);
+        }
+    }
+
+    // a wheel: a 16-sided drum about x, the tread dark, the faces a lighter rim and darker tyre wall
+    // in alternating spokes so the spin shows
+    void buildWheel() {
+        meshData w;
+        const int N = 16;
+        const float R = shape.wheelRadius, r = R * 0.68f, hw = shape.wheelWidth * 0.5f;
+        for (int k = 0; k < N; k++) {
+            float a0 = 2.f * PI * k / N, a1 = 2.f * PI * (k + 1) / N;
+            vec3 p0 = {0.f, R * std::sin(a0), R * std::cos(a0)}, p1 = {0.f, R * std::sin(a1), R * std::cos(a1)};
+            vec3 q0 = p0 * (r / R), q1 = p1 * (r / R);
+            vec3 tread = {0.035f, 0.035f, 0.037f}, wall = {0.055f, 0.055f, 0.058f};
+            vec3 rim = k % 4 < 2 ? vec3{0.55f, 0.55f, 0.57f} : vec3{0.12f, 0.12f, 0.13f};
+            vec3 L = {-hw, 0.f, 0.f}, Rt = {hw, 0.f, 0.f};
+            w.quad(p0 + L, p0 + Rt, p1 + Rt, p1 + L, tread);
+            for (vec3 side : {Rt, L}) {
+                vec3 in = side * 0.8f;  // the rim sits a little in from the tyre's wall
+                scenery::outward(w, p0 + side, p1 + side, q1 + side, -side, wall);
+                scenery::outward(w, p0 + side, q1 + side, q0 + side, -side, wall);
+                scenery::outward(w, q0 + in, q1 + in, in, -side, rim);
+            }
+        }
+        wheel.upload(w);
+    }
+};

@@ -42,15 +42,14 @@ drive/
   src/
     gl.hpp            GL 3.3 core from the platform headers (no loader), shader/buffer helpers
     renderer.hpp      shaders (lit + fog), sky, ground grid, corridor map, instanced scenery, shadow map (later)
-    camera.hpp        the chase camera
+    camera.hpp        chase, bonnet and orbit cameras
     noise.hpp         the land's height: integer-hashed value noise, in C++ and GLSL
     road.hpp          curvature profile, smoothed height, corridor, chunk streaming, road meshes and
                       posts, closest-point queries
     scenery.hpp       tree and rock meshes; seeded placement per tile (drawn instanced)
     car.hpp           chassis model: position, heading, yaw rate, slip; ties to engineSim
-    carmesh.hpp       a simple low-poly body and wheels (procedural, no external assets)
-    hud.hpp           speed, rpm, gear, engine name (text with the existing SpaceMono font)
-    input.hpp         keyboard (and gamepad later) -> steer, throttle, brake, clutch, shifts
+    carmesh.hpp       body styles picked by engine, lofted low-poly bodies, wheels (no external assets)
+    hud.hpp           text (a glyph atlas from engine_sim's Space Mono) and panels over the frame
 ```
 
 ### The loop
@@ -130,7 +129,7 @@ Each phase ends with something runnable.
   view with speed; the render origin is the car's position snapped to 1 km cells (floats stay small).
 - The ground: one quad under the camera; grass noise and 5 m / 50 m grid lines from world position,
   tiling on 1000 m so it stays continuous when the origin jumps.
-- `src/carbox.hpp`: a placeholder body and four spinning wheels, driven straight along -z by
+- `src/carbox.hpp` (replaced by `src/carmesh.hpp` in phase 5): a placeholder body and four spinning wheels, driven straight along -z by
   `drive.distance`.
 - Scripted runs: `--throttle`, `--frames` (fixed 1/60 s steps), `--screenshot`; the exit line reports
   speed, distance and frame times.
@@ -227,15 +226,41 @@ Each phase ends with something runnable.
   needs BEHIND raised. Far away (past ~1 km) the coarse ground grid can still cover the road in places
   where it cuts through a rise; fog hides most of it.
 
-### Phase 5: car, camera, sound, HUD
-- A procedural low-poly car body sized from the engine type (sports car or saloon proportions), and
-  wheels that turn with `drive.v`, steer, and sit on suspension springs (visual only).
-- Cameras: chase (lagged, leans into corners), bonnet, and a free orbit; C cycles them (or V if C
-  stays the clutch).
-- Audio: the listener follows the camera; the car's exhaust outlets, intake and engine positions
-  come from the car's pose, so stereo works as it does in engine_sim (M cycles mono/stereo/mute).
-- HUD: speed (km/h by default, mph as a setting), rpm bar, gear, engine name, and the leveller/speaker toggles (K, O).
-- **Done when:** it plays like a game: pick an engine on the command line, start it, drive.
+### Phase 5: car, camera, sound, HUD (done)
+- **Bodies** (`src/carmesh.hpp`): a style per engine: hatchback (the inline-4), saloon (RS 3), coupe
+  (Mustang V6, RB26, LFA), mid-engined supercar (LaFerrari, Agera R), open-wheeler (CA2006); any other
+  engine by its drag area. Each is lofted through 7-8 cross-sections (sills, belt line, roof or
+  deck), flat-shaded, glass where a section has a cabin and on steep screens, with lamps, bumpers,
+  a grille and mirrors; the open-wheeler has wings, a helmet and a roll hoop. Generic proportions,
+  not models of the real cars. Wheel size from engine_sim's `wheelRadius`; the chassis takes its
+  track and wheelbase from the body.
+- **Wheels and suspension (visual):** each wheel stands on the ground under it (four
+  `groundAt` queries); the body follows their plane on springs (1.5 Hz, damping 0.45, travel
+  limited to 8 cm and 2 degrees), leaning nose up accelerating and outwards in corners. The tyres
+  stand a little proud of the body, which has no wheel arches.
+- **Cameras** (`src/camera.hpp`, V cycles; C stays the clutch): chase as before; bonnet (fixed to the
+  body at the windscreen's foot, pitching and rolling with it); orbit (drag with the mouse to turn,
+  wheel to zoom 3-15 m; it turns with the car). `--camera chase|bonnet|orbit`. The road is now kept
+  1200 m behind the car (was 400) for the orbit camera's view back.
+- **Stereo:** engine_sim's `spatialMixer` with the sources placed in car space: the tailpipes at the
+  back (pointing backwards), the intake above the engine, the block, the turbo beside it; the engine
+  over the front axle, behind the cabin in the mid-engined cars. The listener is the camera, in car
+  space. Calibrated at the chase view at rest, so there stereo is the mono mix, placed. M cycles
+  stereo, muted, mono (starts in stereo; `--sound mono`). Checked by level: chase matches mono; from
+  either side the ear towards the tailpipe is louder; from the front it is quieter (the pipes point
+  away); the bonnet camera hears it a little quieter than the chase view. No change in
+  engine_simulator: `engineSound::space` is public.
+- **HUD** (`src/hud.hpp`): the glyphs come from sf::Font at three sizes, copied out of its pages
+  into one texture of drive's own, drawn as quads with a small shader (sfml-graphics cannot draw into
+  the 3.3 core window). Speed and distance (U: km/h and km, or mph and miles; `--units imperial`),
+  a segmented rev counter with the red zone from the rev limit, rpm, gear, the gearbox's mode, the
+  clutch and ignition, the engine's label, body style, camera, sound, leveller and voicing, fps, the
+  autosteer, and "hold Space" while the engine is stopped. H hides it; `--no-hud`.
+- Checked: screenshots of six cars in all three cameras; `--selftest` passes; autosteer 3 minutes:
+  the RS 3 never leaves the asphalt (272 km/h); the LaFerrari and the CA2006 reach 310-320 km/h and
+  touch the gravel shoulder in about 6 % of samples (the 60 m pursuit look-ahead is short at
+  88 m/s; a longer one cut the corners and left the road, so that is left for the autosteer later).
+  120 Hz on screen.
 
 ### Phase 6: feel and polish
 - A friction circle: drive force and cornering share the tyres' grip; wheelspin and power oversteer

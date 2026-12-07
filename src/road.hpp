@@ -36,7 +36,7 @@ public:
     static constexpr double LIFT = 0.05;       // asphalt above the land
     static constexpr double CHUNK = 200.0;     // m of road per mesh
     static constexpr double AHEAD = 2200.0;    // m generated and meshed ahead of the car
-    static constexpr double BEHIND = 400.0;    // m kept behind it
+    static constexpr double BEHIND = 1200.0;   // m kept behind it (the orbit camera looks back)
     static constexpr double SHOULDER_DROP = -0.06;  // the shoulder's outer edge, m relative to the land
     static constexpr double MAX_HEADING = 1.4;  // rad either side of the start's heading: the road always
                                                 // runs the same general way, so it can never cross itself
