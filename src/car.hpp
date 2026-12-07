@@ -66,6 +66,7 @@ public:
     double tractionPeak = 1e9, tractionStiffness = 2e5;  // for engine_sim's drivetrain (tyreSlip)
     double brakeApplied = 0.0;  // N the brakes really pass to the road (what the tyres leave them)
     double slipFront = 0.0, slipRear = 0.0;  // rad, the axles' (relaxed) slip angles
+    double alongChange = 0.0;  // m/s the last step adds to the speed along the heading (for the host to apply)
 
     // place the car on the road at s, `offset` m right of the centre line, heading along it, still
     void placeOnRoad(const road &rd, double sAt, double offset) {
@@ -81,8 +82,8 @@ public:
     // one step. u: speed along the heading (drive.v); mass in kg; input -1..1; ax: the car's
     // acceleration along its heading (m/s^2, for the load transfer); driveForce: what the driven tyres
     // push with (drive.tyreForce, N); brakeForce: what the brakes take (N); slipRatio: the driven
-    // wheels' (drive.slipRatio()). Returns the force (N)
-    // against the motion that cornering and the ground cost, for drive.extraResist
+    // wheels' (drive.slipRatio()). Returns the force (N) against the motion that soft ground costs, for
+    // drive.extraResist; the sideways dynamics' change to the speed along the heading is in alongChange
     double step(double dt, double u, double mass, double input, const road &rd, double ax = 0.0, double driveForce = 0.0,
                 double brakeForce = 0.0, double slipRatio = 0.0) {
         const double g = 9.81, L = P.a + P.b;
@@ -120,10 +121,11 @@ public:
         const double cs = std::cos(steer), sn = std::sin(steer);
         const double uF = u * cs + vyF * sn, sideF = -u * sn + vyF * cs;
         const double uR = u, sideR = vyR;
-        // relaxation: d(alpha)/dt = (-side - k alpha) / RELAX with k = |along| (+ a little, so a tyre
-        // that is not rolling still lets go eventually), solved exactly over the step
+        // relaxation: d(alpha)/dt = (-side - k alpha) / RELAX with k = |along| (+ 0.25 m/s, so a tyre
+        // that is not rolling lets go of a slide's deflection within a couple of seconds instead of
+        // creeping the stopped car round), solved exactly over the step
         auto relaxTo = [&](double alpha, double along, double side) {
-            const double k = std::fabs(along) + 0.05;
+            const double k = std::fabs(along) + 0.25;
             const double target = -side / k;
             return std::clamp(target + (alpha - target) * std::exp(-k * dt / P.relax), -1.4, 1.4);
         };
@@ -189,12 +191,13 @@ public:
         x += (fx * u + lx * vLat) * dt;
         z += (fz * u + lz * vLat) * dt;
 
-        // what it costs: the front tyres' force has a component against the motion when steered, and
-        // the sideslip turns some of the speed into sideways motion (m v r); plus soft ground
-        double drag = frontForce * sn - mass * vLat * yawRate;
-        drag = std::max(drag, 0.0);
-        drag += chassisParams::rolling(ground) * mass * g;
-        return drag;
+        // along the car (engine_sim's speed, which the host changes by alongChange): the steered front
+        // tyres' force has a component along it, and a rotating car's sideways motion turns into motion
+        // along it (+ v r: spun 90 degrees while sliding sideways, it is moving nose or tail first).
+        // Both signed, so a car sliding sideways at no speed along its nose keeps its momentum
+        alongChange = (-frontForce * sn / mass + vLat * yawRate) * dt;
+        // what it costs besides: soft ground
+        return chassisParams::rolling(ground) * mass * g;
     }
 
     // the understeer gradient (rad of steer per g of cornering), from the axles' stiffnesses

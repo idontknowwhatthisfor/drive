@@ -306,6 +306,15 @@ Each phase ends with something runnable.
   spins past ~25 km/h (steered wheels trailing, as in a real car); the Agera R's launch slide (the
   case in the recording) now builds to fully sideways and unwinds over ~1.5 s instead of snapping
   straight; the eight-car autosteer check is unchanged. `--reverse` selects R in a scripted run.
+- **A rotating slide keeps its momentum**: the speed along the heading (engine_sim's `drive.v`) now
+  takes the sideways dynamics' share directly each chassis step, with either sign: the steered front
+  tyres' push along the car, and v r (spun 90 degrees while sliding sideways, the car is moving nose
+  or tail first). Before, that term was only a drag scaled by the speed along the nose, so it vanished
+  for a car sliding sideways at none: the slide stayed sideways in the car's frame while it rotated,
+  and a stopped car (as in the second recording) went on spinning on the spot. A tyre that is not
+  rolling lets go of a slide's deflection within about 2 s (relaxation floor 0.25 m/s), so a stopped
+  car does not creep round. The HUD's speed is now over the ground (along and across). `--lift s`
+  lets go of a scripted throttle; the trace adds the yaw rate and the sideways speed.
 - **Traction control** (X; on by default; `--no-tc`): a fuel trim (engine_simulator change 3), so
   the gearbox still reads your pedal. It holds the slip near 8 %, less while cornering and less again
   once the car slides (stability control's job), proportional and integral, the slip seen over at

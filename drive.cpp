@@ -70,6 +70,7 @@ struct options {
     std::string then;          // scripted runs: change to this engine (id[:variant]) halfway through
     bool menu = false;         // scripted runs: open the engine picker
     bool reverse = false;      // scripted runs: select reverse at the start
+    double lift = -1.0;        // scripted runs: let go of the throttle after this many s (--throttle)
 };
 
 const char *SOUND_MODES[] = {"mono", "stereo", "muted"};
@@ -79,7 +80,7 @@ void usage(std::FILE *out) {
                  "usage: drive [--engine-type id] [--variant name] [--engine-sim dir] [--mute] [--start] [--frames n]\n             [--throttle 0..1] [--screenshot file.png] [--seed n] [--trace] [--trace-period s]\n             [--autosteer] [--steer -1..1] [--camera chase|bonnet|orbit]\n"
                  "             [--units metric|imperial] [--sound mono|stereo] [--no-hud]\n"
                  "             [--no-tc] [--time hh:mm] [--day-minutes m] [--no-shadows] [--no-settings]\n"
-                 "             [--then id[:variant]] [--menu] [--reverse]   (scripted: change engine halfway, show the picker, R)\n"
+                 "             [--then id[:variant]] [--menu] [--reverse] [--lift s]   (scripted: change engine halfway, show the picker, R)\n"
                  "       drive --list | --selftest [--seed n]\n"
                  "keys:  W throttle   S brake   A/D steer (or the arrows)   Space starter\n"
                  "       C clutch   E/Q gear up/down   T automatic/manual   Z sport (auto) or NORMAL/DCT (manual)\n"
@@ -166,6 +167,7 @@ options parseArgs(int argc, char **argv, options o = {}) {
         else if (a == "--then") o.then = next();
         else if (a == "--menu") o.menu = true;
         else if (a == "--reverse") o.reverse = true;
+        else if (a == "--lift") o.lift = std::stod(next());
         else if (a == "--help" || a == "-h") {
             usage(stdout);
             std::exit(0);
@@ -449,6 +451,7 @@ int main(int argc, char **argv) {
     double physAccum = 0.0;
     double physTime = 0.0;  // s of wall time spent stepping the engine, for the title's load figure
     double frameTime = 0.0;
+    double runTime = 0.0;  // s of simulated time since the start (scripted runs)
     int frame = 0;
     // frame times for the exit report (--frames) and the title's fps
     double fpsTime = 0.0, worstFrame = 0.0, totalTime = 0.0;
@@ -560,6 +563,7 @@ int main(int argc, char **argv) {
         // which macOS does not apply to a window that is not on screen
         double dt = opt.frames > 0 ? 1.0 / 60.0 : std::min(wall, 1.0 / 30.0);
         frameTime += dt;
+        runTime += dt;
         if (frame >= 10) {  // the first frames include the setup and the driver's shader compiles
             worstFrame = std::max(worstFrame, wall);
             totalTime += wall;
@@ -595,7 +599,8 @@ int main(int argc, char **argv) {
             return focus && !menuOpen && i < sf::Keyboard::KeyCount && keys[i];
         };
         sim.starter = held(K::Space) || (opt.start && frame < 60) || sim.time < autoStartUntil;
-        sim.pedalTarget = opt.throttle >= 0.0 ? opt.throttle : held(K::W) || held(K::Up) ? 1.0 : 0.0;
+        sim.pedalTarget = opt.throttle >= 0.0 ? (opt.lift >= 0.0 && runTime >= opt.lift ? 0.0 : opt.throttle)
+                                              : held(K::W) || held(K::Up) ? 1.0 : 0.0;
         sim.drive.brake = held(K::S) || held(K::Down);
         sim.drive.clutchPedal = held(K::C);
 
@@ -650,6 +655,9 @@ int main(int argc, char **argv) {
                 const double brakeForce = sim.drive.brake && std::fabs(sim.drive.v) > 0.05 ? sim.drive.mass() * fullBrakeDecel : 0.0;
                 sim.drive.extraResist = body.step(cdt, sim.drive.v, sim.drive.mass(), steerInput, rd, sim.drive.accel,
                                                   sim.drive.tyreForce, brakeForce, sim.drive.slipRatio());
+                // the sideways dynamics' share of the speed along the heading (the steered tyres' drag,
+                // a rotating slide's sideways motion turning into forward or backward motion)
+                sim.drive.v += body.alongChange;
                 sim.drive.tractionPeak = body.tractionPeak;
                 // the car slows by what the tyres pass (held still, the brakes hold it fully)
                 sim.drive.P.brakeDecel = std::fabs(sim.drive.v) > 0.05 && sim.drive.brake ? body.brakeApplied / sim.drive.mass() : fullBrakeDecel;
@@ -823,7 +831,7 @@ int main(int argc, char **argv) {
             if (wallClock < noteUntil) hud.text(W * 0.5f, H * 0.22f, hudLayer::MEDIUM, note, white, 0.5f);
             if (sim.rpm() < 100.0 && !sim.starter && !menuOpen) hud.text(W * 0.5f, H * 0.32f, hudLayer::MEDIUM, "hold Space to start the engine", white, 0.5f);
             // bottom left: speed and distance
-            const double speed = std::fabs(sim.drive.v) * (imperial ? 2.236936 : 3.6);
+            const double speed = std::hypot(sim.drive.v, body.vLat) * (imperial ? 2.236936 : 3.6);  // over the ground
             const double dist = sim.drive.distance / (imperial ? 1609.344 : 1000.0);
             hud.rect(12.f, H - 112.f, 250.f, 100.f, panel);
             std::snprintf(buf, sizeof buf, "%.0f", speed);
@@ -895,7 +903,7 @@ int main(int argc, char **argv) {
             char title[256];
             std::snprintf(title, sizeof title, "drive - %s - %4.0f rpm - %s%s - %3.0f %s - %.0f fps, physics %2.0f%%",
                           type->name, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.automatic ? " auto" : "",
-                          std::fabs(sim.drive.v) * (imperial ? 2.236936 : 3.6), imperial ? "mph" : "km/h", fps, load);
+                          std::hypot(sim.drive.v, body.vLat) * (imperial ? 2.236936 : 3.6), imperial ? "mph" : "km/h", fps, load);
             window.setTitle(title);
             titleClock.restart();
             physTime = frameTime = 0.0;
@@ -905,11 +913,12 @@ int main(int argc, char **argv) {
             const roadSample h = rd.at(body.s);
             const char *ground = body.ground == surface::asphalt ? "asphalt" : body.ground == surface::gravel ? "gravel" : "grass";
             std::printf("t %5.1f s  s %7.0f m  %5.1f km/h  %5.0f rpm  gear %s  grade %+5.1f %%  radius %6s  lat %+6.2f m  "
-                        "steer %+5.1f deg  ay %4.1f  slip %+5.1f deg  spin %+5.2f  tc %.2f  drag %5.0f N  %s\n",
+                        "steer %+5.1f deg  ay %4.1f  slip %+5.1f deg  yaw %+6.1f deg/s  vlat %+5.1f  spin %+5.2f  tc %.2f  drag %5.0f N  %s\n",
                         sim.time, body.s, sim.drive.v * 3.6, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.grade * 100.0,
                         std::fabs(h.k) > 1e-6 ? std::to_string(static_cast<int>(1.0 / h.k)).c_str() : "-", body.lateral,
                         body.steer * 180.0 / PI, body.latAccel,
-                        std::atan2(body.vLat, std::max(std::fabs(sim.drive.v), 0.1)) * 180.0 / PI, sim.drive.slipRatio(), tcGain,
+                        std::atan2(body.vLat, std::max(std::fabs(sim.drive.v), 0.1)) * 180.0 / PI, body.yawRate * 180.0 / PI, body.vLat,
+                        sim.drive.slipRatio(), tcGain,
                         sim.drive.extraResist, ground);
         }
 
