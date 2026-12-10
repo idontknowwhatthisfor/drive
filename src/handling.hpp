@@ -289,16 +289,18 @@ private:
             aPerp = perp;
             aAlong = along;
         }
-        // the engine pushes along the nose, but the simulation puts its drive along the path: with the
-        // body off its path the push's sideways part turns the path toward the nose (power holds a
-        // drift) and the rest of it goes
+        // the engine pushes along the nose (in reverse, towards the tail), but the simulation puts its
+        // drive along the path: with the body off its path the push's sideways part turns the path
+        // toward where the engine pushes (power holds a drift) and the rest of it goes. (eng_game did
+        // this driving forwards only; drive does it in reverse too, or a car spun round while reversing
+        // went on being pushed along its path, nose first, by the reverse gear)
         {
             const double beta = bodySlip();
-            const double fwd = std::max(0.0, std::min(push, mu * gEff));
-            if (fwd > 0.0 && v > 0.5 && std::fabs(beta) > 0.02) {
-                psi += fwd * std::sin(beta) / vt * dt;
-                resist += mass * fwd * (1.0 - std::cos(beta));
-                aPerp += fwd * std::sin(beta);
+            const double p = std::clamp(push, -mu * gEff, mu * gEff);
+            if (p * v > 0.0 && sp > 0.5 && std::fabs(beta) > 0.02) {
+                psi += p * std::sin(beta) / v * dt;
+                resist += mass * std::fabs(p) * (1.0 - std::cos(beta));
+                aPerp += p * std::sin(beta);
             }
             // stopped (or with the nose the wrong way at a crawl): it sets off along the nose
             if (sp < 0.3 || (sp < 0.8 && std::cos(beta) < 0.0)) psi = yaw;

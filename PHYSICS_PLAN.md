@@ -74,10 +74,14 @@ Phases 0-3 done (2026-12-10):
   centre, sideslip under 4 degrees), parked still, LaFerrari 0-100 5.6 s from key-on (old 5.4).
 
 Open, for phase 4:
-- Reversing at full lock: after the spin the eng car carries on at up to 46 km/h, 100 m away (old:
-  stays round, 12 m). Crawl at full lock wider (12 m vs 8 m).
+- Reversing at full lock: after the spin the eng car carried on at up to 46 km/h, 100 m away. Fixed:
+  the engine's push is turned towards the tail in reverse as it is towards the nose going forwards
+  (eng_game did forwards only); now it stays round within 14 m (old: 13 m).
+- Crawl at full lock: not a problem. The circle is 3.7-4.5 m in radius as before; the 12 m was how
+  far the circle drifted from the centre line.
 - Handbrake on a rear-driven car with throttle: the rears are locked for the grip, but engine_sim's
-  driven wheels still spin up (it knows nothing of the handbrake).
+  driven wheels still spin up (it knows nothing of the handbrake). Locking them needs a new
+  engine_sim hook, a brake on the driven wheels: not done (only the existing hooks are used).
 - The settings round trip has not been run interactively (scripted runs skip the settings file).
 
 ## Decisions to make first (answered above)

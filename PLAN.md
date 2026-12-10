@@ -381,9 +381,11 @@ Each phase ends with something runnable.
   the first chassis).
 - Checked: eight cars on autosteer for 3 minutes, all on the asphalt (within 3.3 m of the centre,
   sideslip under 4 degrees); parked still; the LaFerrari 0-100 km/h in 5.6 s from key-on (5.4 before).
-- To improve: reversing at full lock carries on far after the spin; at a crawl on full lock the
-  circle is wider; with the handbrake and throttle on a rear-driven car engine_sim still spins the
-  driven wheels.
+- The engine's push is turned towards the tail in reverse as towards the nose going forwards
+  (eng_game did forwards only), so a car spun round while reversing does not go on being driven
+  nose first by the reverse gear.
+- To improve: with the handbrake and throttle on a rear-driven car engine_sim still spins the driven
+  wheels (locking them needs a wheel brake in engine_sim).
 
 ### Later
 - Bikes: lean from the steering and speed, a rider, wheelies from engine_sim's wheelie control,

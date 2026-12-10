@@ -8,7 +8,7 @@ auto-lfa           maxlat   3.17 m  off-asphalt   0.0 %  maxslip   3.9 deg  top 
 auto-rb26          maxlat   2.44 m  off-asphalt   0.0 %  maxslip   2.0 deg  top 249.2 km/h
 parked             maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top   0.0 km/h
 crawl-lock         maxlat  12.10 m  off-asphalt  56.7 %  maxslip  23.8 deg  top  20.7 km/h
-reverse-lock       maxlat 102.37 m  off-asphalt  76.7 %  maxslip 180.0 deg  top  46.0 km/h
+reverse-lock       maxlat  13.67 m  off-asphalt  76.7 %  maxslip 179.6 deg  top  22.7 km/h
 launch-tc          maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 197.2 km/h
 launch-notc        maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 194.6 km/h
 powerslide         maxlat   7.73 m  off-asphalt  38.0 %  maxslip 127.0 deg  top  22.5 km/h
