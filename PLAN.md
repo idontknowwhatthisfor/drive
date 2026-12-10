@@ -13,7 +13,7 @@ existing one.
 |---|---|
 | Project shape | A separate app in `tool/drive/` that `#include`s engine_sim's headers from `../engine_simulator`. No copied code: engine changes come through on the next build. |
 | Steering | Manual from the start: keyboard (and later a gamepad), with a lateral tyre model. |
-| Vehicles | Cars first. Bikes (lean, wheelies, a rider) are a later phase. |
+| Vehicles | Cars first; bikes (lean, wheelies, a rider) since phase 8. |
 | Renderer | A new OpenGL 3.3 core renderer in `drive/`. engine_sim's GLSL 120 renderer is not used. |
 | Name | `drive`. |
 | Units | Metric by default (km/h, m, °C); imperial is a setting. |
@@ -83,8 +83,7 @@ speed runs along the car's **path**, and `src/handling.hpp` (eng_game's handling
 - **Grip** from the surface (asphalt, gravel shoulder, grass) times the body's tyres, plus downforce.
 - **Grade**: each chassis step samples the ground under the front and rear axles and sets
   `drive.grade` from the pitch along the heading. Hills load the engine; you hear it.
-- **Cornering drag, off-road resistance, the handbrake's locked rears and the stability control's
-  braked wheel**: forces in engine_sim's `drive.extraResist` (see below).
+- **Cornering drag, off-road resistance and the stability control's braked wheel**: forces in engine_sim's `drive.extraResist` (see below).
 - **Wheelspin**: the driven axles' grip is engine_sim's `tractionPeak` (change 2 below).
 - **Position**: integrate `drive.v` along the path.
 
@@ -375,8 +374,9 @@ Each phase ends with something runnable.
   engine_sim's hooks as drive did (wheelspin, the fuel trim for traction control, `extraResist`,
   `brakeDecel`, `grade`) and keeps drive's grip (surface times the body's tyres).
 - New: assisted steering (full keys ask for the grip that is left; L switches to manual, full lock
-  at any speed), stability control (Y), the handbrake (Left Shift). Settings `steering` and
-  `stability-control`; HUD lights ESC, MANUAL STEERING, HANDBRAKE.
+  at any speed), stability control (Y). Settings `steering` and `stability-control`; HUD lights ESC
+  and MANUAL STEERING. (eng_game's handbrake came too, then went: engine_sim's brake acts on the
+  car, not the wheels, so a rear-driven car's rears spun under it.)
 - `tests/physics_checks.sh`: 16 scripted runs; summaries in `tests/baseline/` (eng.txt now, old.txt
   the first chassis).
 - Checked: eight cars on autosteer for 3 minutes, all on the asphalt (within 3.3 m of the centre,
@@ -384,12 +384,31 @@ Each phase ends with something runnable.
 - The engine's push is turned towards the tail in reverse as towards the nose going forwards
   (eng_game did forwards only), so a car spun round while reversing does not go on being driven
   nose first by the reverse gear.
-- To improve: with the handbrake and throttle on a rear-driven car engine_sim still spins the driven
-  wheels (locking them needs a wheel brake in engine_sim).
+
+### Phase 8: bikes (done)
+- Every bike engine is in the picker. The riding is eng_game's (`bikeTurn`, `wheelies` in
+  `src/handling.hpp`): the keys turn the bike at a rate up to 1.1 g (half with the front up), the nose
+  follows the path, the lean is drawn only; the front lifts about the rear patch at the acceleration
+  engine_sim's wheelie control holds the bike to (~1.05 g), so with the control on (B, the default;
+  `--no-wheelie-control`, setting `wheelie-control`) it stays down, and it watches the pitch too.
+  Off, a strong bike wheelies in the low gears and, held flat out past ~95 degrees, loops over: in
+  drive that costs most of the speed ("LOOPED IT!") and you ride on, as in eng_game's Free Ride.
+- engine_sim's hooks as for the cars: the rear wheel spins for real (its grip mu times all the weight,
+  which it carries at the wheelie), drive's traction control (X) on bikes too (eng_game's bikes had
+  none, but could not spin: without it a bike spins up from rest and its tyre never pushes enough to
+  lift the front). Tyres: eng_game's grip, sport 1.5, the cruiser and the underbone 1.25.
+- In manual (T) the rider works the lever at low speed (eng_game's auto clutch): in when stopped or
+  rolling off, out once the revs are up, down to 1st when stopped; on the move T keeps the gear that
+  suits the speed. C still works it yourself.
+- Bodies (`src/carmesh.hpp`): a sport bike (fairing, screen, the rider tucked), the cruiser (the Road
+  Glide: batwing fairing, bags, upright), the underbone (the MX King: leg shield, step-through),
+  boxes and beams, generic proportions. Drawn leaned and pivoted about the rear tyre in a wheelie;
+  the bonnet camera is the rider's eyes. HUD: WHEELIE CONTROL OFF, WHEELIE n deg.
+- Checked: the S 1000 RR 0-100 km/h ~2.9 s after pulling away with the control on; off, wheelies
+  and loops at full throttle; autosteer keeps the S 1000 RR (to 303 km/h), the Road Glide and the MX
+  King on the asphalt; a change of engine between a car and a bike either way.
 
 ### Later
-- Bikes: lean from the steering and speed, a rider, wheelies from engine_sim's wheelie control,
-  the bike gearbox's keys.
 - Gamepad: analogue throttle, brake and steering (SFML's joystick API).
 - Biomes (forest, desert, coast, snow) blended along the road.
 - Weather (rain lowers grip and fog distance).

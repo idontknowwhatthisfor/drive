@@ -8,6 +8,10 @@
 // the sides to the belt line, then in to the roof (the cabin) or the bonnet and deck. Side faces above
 // the belt line are glass where the section has a cabin, top faces where they slope steeply (the
 // windscreen and rear window).
+//
+// A bike (any engine engine_sim marks as one) is built of boxes and beams instead: wheels in line,
+// the engine, tank, seat and tail, forks and bars, and a rider (crouched on a sport bike, upright on
+// the cruiser and the underbone). Its lean and its wheelies are drawn by the body's matrix (drive.cpp).
 #pragma once
 #include "mesh.hpp"
 #include "renderer.hpp"
@@ -15,7 +19,8 @@
 #include <src/engine_type.hpp>  // engine_sim's
 #include <string>
 
-enum class bodyStyle { hatch, saloon, coupe, supercar, openWheel };
+enum class bodyStyle { hatch, saloon, coupe, supercar, openWheel, bike };
+enum class bikeKind { sport, cruiser, underbone };
 
 struct carShape {
     bodyStyle style = bodyStyle::saloon;
@@ -29,6 +34,9 @@ struct carShape {
     float grip = 1.f;           // the tyres' grip relative to an ordinary road tyre
     float downforce = 0.f;      // N per (m/s)^2
     vec3 paint = {0.55f, 0.06f, 0.04f};
+    bool bike = false;
+    bikeKind kind = bikeKind::sport;
+    vec3 trim = {0.9f, 0.9f, 0.92f};  // a bike's second colour
     // cross-sections: where along the body (0 nose .. 1 tail), half-width (of width / 2), sill height
     // (m), belt and roof heights (of height), the cabin's or deck's half-width (of width / 2)
     struct station {
@@ -41,20 +49,40 @@ struct carShape {
     float cgZ() const { return wheelbase * (0.5f - weightFront); }
     float frontZ() const { return -wheelbase * 0.5f - (length - wheelbase) * frontShare - cgZ(); }
     float zAt(float t) const { return frontZ() + t * length; }
+    float frontAxleZ() const { return -wheelbase * 0.5f - cgZ(); }
+    float rearAxleZ() const { return wheelbase * 0.5f - cgZ(); }
+    // a bike's rider: the hip (on the seat), the shoulders' height and how far forward they lean
+    vec3 riderHip() const {
+        float zF = frontAxleZ();
+        return kind == bikeKind::sport ? vec3{0.f, 0.90f, zF + 0.95f}
+             : kind == bikeKind::cruiser ? vec3{0.f, 0.78f, zF + 1.05f} : vec3{0.f, 0.82f, zF + 0.80f};
+    }
+    vec3 riderShoulder() const {
+        float lean = kind == bikeKind::sport ? 0.95f : kind == bikeKind::cruiser ? 0.08f : 0.25f;  // rad forward from upright
+        return riderHip() + vec3{0.f, 0.55f * std::cos(lean), -0.55f * std::sin(lean)};
+    }
+    vec3 barEnd(float side) const {
+        float zF = frontAxleZ();
+        return kind == bikeKind::sport ? vec3{side * 0.30f, 0.92f, zF + 0.40f}
+             : kind == bikeKind::cruiser ? vec3{side * 0.42f, 1.12f, zF + 0.45f} : vec3{side * 0.34f, 1.00f, zF + 0.30f};
+    }
 
     // where the engine sits, and the sound sources (car space, m)
     vec3 enginePos() const {
+        if (bike) return {0.f, 0.45f, (frontAxleZ() + rearAxleZ()) * 0.5f - 0.05f};
         if (style == bodyStyle::openWheel) return {0.f, 0.32f, 0.55f - cgZ()};
         if (midEngine) return {0.f, 0.48f, wheelbase * 0.5f - 0.85f - cgZ()};
         return {0.f, 0.62f, -wheelbase * 0.5f + 0.15f - cgZ()};
     }
     vec3 tailpipe() const {
         float zt = zAt(1.f);
+        if (bike) return {0.18f, kind == bikeKind::sport ? 0.55f : 0.38f, rearAxleZ() + (kind == bikeKind::sport ? 0.05f : 0.25f)};
         if (style == bodyStyle::openWheel) return {0.f, 0.48f, zt - 0.10f};
         return {0.25f, std::max(0.22f, stations.back().sill + 0.02f), zt + 0.02f};
     }
     // the headlamps (side 0 left, 1 right), where the body draws them
     vec3 lampPos(int side) const {
+        if (bike) return {0.f, kind == bikeKind::cruiser ? 0.98f : 0.86f, frontAxleZ() + 0.02f};
         const station &n = stations[1];
         float yf = (n.belt * height + n.sill) * 0.5f + 0.095f;
         if (style == bodyStyle::openWheel) yf = 0.45f;
@@ -62,14 +90,51 @@ struct carShape {
     }
     // the bonnet camera: just above the bonnet at the windscreen's foot, on the centre line
     vec3 bonnetEye() const {
+        if (bike) return riderShoulder() + vec3{0.f, 0.22f, -0.10f};  // the rider's eyes
         const station &s = stations[static_cast<std::size_t>(screenBase)];
         return {0.f, s.roof * height + 0.30f, zAt(s.t) + 0.15f};
     }
 };
 
+// a bike's shape: a sport bike, the cruiser (the Road Glide) or the underbone (the MX King). Generic
+// proportions, not models of the real bikes. The weight on the front from eng_game's chassisFor
+inline carShape bikeShape(const std::string &id, const drivetrainParams &d) {
+    auto is = [&](const char *p) { return id.rfind(p, 0) == 0; };
+    carShape c;
+    c.style = bodyStyle::bike;
+    c.bike = true;
+    c.wheelRadius = static_cast<float>(d.wheelRadius);
+    c.driveFront = 0.f;
+    c.track = 0.30f;  // the ground is felt under both sides of each tyre (the wheels are drawn in line)
+    c.frontShare = 0.55f;
+    if (is("road-glide")) {
+        c.kind = bikeKind::cruiser, c.styleName = "cruiser";
+        c.length = 2.60f, c.width = 0.95f, c.height = 1.40f, c.wheelbase = 1.63f, c.wheelWidth = 0.20f, c.weightFront = 0.45f;
+        c.paint = {0.10f, 0.11f, 0.13f}, c.trim = {0.70f, 0.70f, 0.72f};
+    } else if (is("mxking")) {
+        c.kind = bikeKind::underbone, c.styleName = "underbone";
+        c.length = 1.95f, c.width = 0.70f, c.height = 1.08f, c.wheelbase = 1.25f, c.wheelWidth = 0.12f, c.weightFront = 0.42f;
+        c.paint = {0.62f, 0.04f, 0.04f}, c.trim = {0.90f, 0.90f, 0.92f};
+    } else {
+        c.kind = bikeKind::sport, c.styleName = "sport bike";
+        c.length = 2.08f, c.width = 0.75f, c.height = 1.15f, c.wheelbase = 1.43f, c.wheelWidth = 0.19f, c.weightFront = 0.52f;
+        // a colour each: tones of their own, no liveries
+        c.paint = is("s1000rr") ? vec3{0.85f, 0.86f, 0.88f} : is("h2") ? vec3{0.06f, 0.07f, 0.08f}
+                : is("zx10r") ? vec3{0.20f, 0.55f, 0.05f} : is("rsv4") ? vec3{0.08f, 0.08f, 0.09f}
+                : is("f4rr") ? vec3{0.55f, 0.04f, 0.05f} : vec3{0.70f, 0.03f, 0.02f};
+        c.trim = is("s1000rr") ? vec3{0.05f, 0.18f, 0.55f} : is("h2") ? vec3{0.55f, 0.56f, 0.58f}
+               : is("rsv4") ? vec3{0.65f, 0.05f, 0.04f} : vec3{0.85f, 0.85f, 0.87f};
+    }
+    // the tyres: eng_game's (tyreGrip, with its 1.25 boost): sport tyres 1.5, the others 1.25. The rear's
+    // peak (mu g) has to stand clear of where the front lifts (~1.05 g), or a bike spins instead of wheelieing
+    c.grip = c.kind == bikeKind::sport ? 1.5f : 1.25f;
+    return c;
+}
+
 // the body that goes with an engine: by its id, else from its drag area
 inline carShape shapeFor(const engineType &t, const drivetrainParams &d) {
     std::string id = t.id;
+    if (t.bike) return bikeShape(id, d);
     auto is = [&](const char *p) { return id.rfind(p, 0) == 0; };
     carShape c;
     if (is("inline4")) c.style = bodyStyle::hatch;
@@ -127,6 +192,7 @@ inline carShape shapeFor(const engineType &t, const drivetrainParams &d) {
         c.screenBase = 2;
         c.paint = {0.85f, 0.85f, 0.88f};
         break;
+    case bodyStyle::bike: break;  // (bikeShape)
     }
     // weight distribution and tyres: front-engined cars nose-heavy, mid-engined ones tail-heavy; the
     // sports cars on stickier tyres, the open-wheeler on slicks
@@ -148,7 +214,8 @@ public:
     void init(const carShape &s) {
         shape = s;
         meshData b;
-        buildBody(b);
+        if (s.bike) buildBike(b);
+        else buildBody(b);
         body.upload(b);
         buildWheel();
     }
@@ -164,6 +231,15 @@ public:
             mat4 turn = k < 2 ? rotateY(steer) : identity();
             ren.drawMesh(wheel, translate(wheelAt[k]) * wheelTurn * turn * rotateX(-(k < 2 ? rollFront : rollRear)));
         }
+    }
+
+    // a bike: place is the body's matrix (its lean and wheelie included); the wheels go with it, the
+    // front one steered
+    void drawBike(worldRenderer &ren, const mat4 &place, float rollFront, float rollRear, float steer) const {
+        ren.drawMesh(body, place);
+        const float R = shape.wheelRadius;
+        ren.drawMesh(wheel, place * translate({0.f, R, shape.frontAxleZ()}) * rotateY(steer) * rotateX(-rollFront));
+        ren.drawMesh(wheel, place * translate({0.f, R, shape.rearAxleZ()}) * rotateX(-rollRear));
     }
 
     // the wheels' centres in car space at rest
@@ -258,6 +334,92 @@ private:
             scenery::blob(m, {0.f, 0.60f, zc}, {0.14f, 0.14f, 0.16f}, [](int) { return 1.f; }, {0.9f, 0.75f, 0.05f});
             m.box({-0.12f, 0.40f, zc + 0.22f}, {0.12f, 0.80f, zc + 0.36f}, dark);
         }
+    }
+
+    // an oriented box from a to b, w across and h thick (for frames, forks and the rider's limbs)
+    static void beam(meshData &m, vec3 a, vec3 b, float w, float h, vec3 col) {
+        vec3 d = b - a;
+        vec3 side = std::fabs(d.x) > 0.9f * length(d) ? vec3{0.f, 1.f, 0.f} : vec3{1.f, 0.f, 0.f};
+        vec3 u = normalize(cross(d, side)), v = normalize(cross(u, d));  // u, v across the beam
+        vec3 hu = u * (h * 0.5f), hv = v * (w * 0.5f);
+        vec3 p[8];
+        for (int k = 0; k < 8; k++) p[k] = (k & 4 ? b : a) + (k & 1 ? hu : hu * -1.f) + (k & 2 ? hv : hv * -1.f);
+        vec3 mid = (a + b) * 0.5f;
+        const int f[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+        for (const auto &q : f) {
+            scenery::outward(m, p[q[0]], p[q[1]], p[q[2]], mid, col);
+            scenery::outward(m, p[q[0]], p[q[2]], p[q[3]], mid, col);
+        }
+    }
+
+    void buildBike(meshData &m) {
+        const carShape &c = shape;
+        const vec3 paint = c.paint, trim = c.trim, dark = {0.03f, 0.03f, 0.035f}, metal = {0.35f, 0.36f, 0.38f};
+        const vec3 glass = {0.05f, 0.07f, 0.09f}, lamp = {1.95f, 1.92f, 1.80f}, tail = {1.55f, 1.02f, 1.02f};
+        const vec3 suit = {0.08f, 0.08f, 0.10f}, suitTrim = trim, helmet = c.paint;
+        const float R = c.wheelRadius, zF = c.frontAxleZ(), zR = c.rearAxleZ();
+        const bool sport = c.kind == bikeKind::sport, cruiser = c.kind == bikeKind::cruiser, under = c.kind == bikeKind::underbone;
+        // the forks (raked back from the front axle) and the head of the frame
+        const vec3 head = {0.f, cruiser ? 0.98f : 0.90f, zF + (cruiser ? 0.42f : 0.33f)};
+        for (float sx : {-1.f, 1.f}) beam(m, {sx * 0.09f, R, zF}, head + vec3{sx * 0.09f, 0.f, 0.f}, 0.05f, 0.05f, sport ? vec3{0.75f, 0.62f, 0.15f} : metal);
+        // the swingarm and the frame down to it
+        for (float sx : {-1.f, 1.f}) beam(m, {sx * 0.10f, R, zR}, {sx * 0.10f, R + 0.12f, zR - c.wheelbase * 0.42f}, 0.06f, 0.07f, under ? dark : metal);
+        if (under) beam(m, head, {0.f, 0.35f, zF + 0.75f}, 0.10f, 0.10f, dark);  // the underbone itself
+        // the engine
+        const float zm = (zF + zR) * 0.5f;
+        m.box({-0.17f, 0.22f, zm - 0.28f}, {0.17f, 0.60f, zm + 0.12f}, cruiser ? metal : dark);
+        if (cruiser) for (float sx : {-1.f, 1.f}) beam(m, {sx * 0.10f, 0.45f, zm}, {sx * 0.24f, 0.80f, zm + (sx < 0 ? -0.18f : 0.10f)}, 0.14f, 0.14f, metal);  // the V's cylinders
+        if (sport) {
+            // fairing, screen, tank, seat, tail
+            m.box({-0.19f, 0.50f, zF + 0.08f}, {0.19f, 0.95f, zF + 0.55f}, paint);
+            m.box({-0.13f, 0.95f, zF + 0.22f}, {0.13f, 1.10f, zF + 0.42f}, glass);
+            m.box({-0.21f, 0.42f, zF + 0.40f}, {0.21f, 0.70f, zF + 0.75f}, trim);  // the fairing's flanks
+            m.box({-0.17f, 0.78f, zF + 0.55f}, {0.17f, 1.00f, zF + 0.92f}, paint);
+            m.box({-0.14f, 0.84f, zF + 0.92f}, {0.14f, 0.90f, zR - 0.35f}, dark);
+            m.box({-0.11f, 0.86f, zR - 0.40f}, {0.11f, 0.98f, zR + 0.12f}, paint);
+            m.box({0.10f, 0.45f, zR - 0.50f}, {0.20f, 0.60f, zR}, metal);  // the silencer
+        } else if (cruiser) {
+            // the batwing fairing, the tank, a low seat, the bags
+            m.box({-0.42f, 0.80f, zF + 0.30f}, {0.42f, 1.10f, zF + 0.55f}, paint);
+            m.box({-0.30f, 1.10f, zF + 0.38f}, {0.30f, 1.22f, zF + 0.50f}, glass);
+            m.box({-0.19f, 0.72f, zF + 0.55f}, {0.19f, 0.92f, zF + 0.98f}, paint);
+            m.box({-0.20f, 0.68f, zF + 0.98f}, {0.20f, 0.76f, zR - 0.15f}, dark);
+            for (float sx : {-1.f, 1.f}) m.box({sx < 0 ? -0.46f : 0.22f, 0.38f, zR - 0.35f}, {sx < 0 ? -0.22f : 0.46f, 0.75f, zR + 0.30f}, paint);
+            m.box({-0.08f, 0.72f, zR + 0.10f}, {0.08f, 0.80f, zR + 0.38f}, paint);  // the rear fender
+            for (float sx : {-1.f, 1.f}) beam(m, {sx * 0.22f, 0.30f, zm}, {sx * 0.24f, 0.34f, zR + 0.30f}, 0.09f, 0.09f, metal);  // the pipes
+        } else {
+            // the underbone: leg shield, step-through floor, a seat over the engine, a short tail
+            m.box({-0.20f, 0.35f, zF + 0.38f}, {0.20f, 0.85f, zF + 0.50f}, paint);
+            m.box({-0.15f, 0.30f, zF + 0.50f}, {0.15f, 0.36f, zm}, dark);
+            m.box({-0.15f, 0.62f, zm - 0.05f}, {0.15f, 0.82f, zR - 0.05f}, trim);
+            m.box({-0.14f, 0.82f, zm - 0.05f}, {0.14f, 0.89f, zR - 0.10f}, dark);
+            m.box({-0.10f, 0.70f, zR - 0.10f}, {0.10f, 0.82f, zR + 0.20f}, paint);
+            beam(m, {0.12f, 0.25f, zm}, {0.16f, 0.35f, zR + 0.10f}, 0.08f, 0.08f, metal);
+        }
+        // the front fender, the bars, the lamps
+        m.box({-0.07f, R + 0.06f, zF - 0.25f}, {0.07f, R + 0.10f, zF + 0.20f}, sport ? paint : trim);
+        beam(m, c.barEnd(-1.f), c.barEnd(1.f), 0.03f, 0.03f, dark);
+        vec3 l = c.lampPos(0);
+        m.box({-0.08f, l.y - 0.04f, l.z - 0.02f}, {0.08f, l.y + 0.04f, l.z + 0.03f}, lamp);
+        float yt = sport ? 0.92f : cruiser ? 0.76f : 0.78f, zt = sport ? zR + 0.12f : zR + (cruiser ? 0.38f : 0.20f);
+        m.box({-0.06f, yt - 0.02f, zt - 0.02f}, {0.06f, yt + 0.03f, zt + 0.015f}, tail);
+
+        // the rider: legs to the pegs, the body, arms to the bars, the helmet
+        const vec3 hip = c.riderHip(), sh = c.riderShoulder();
+        for (float sx : {-1.f, 1.f}) {
+            vec3 h = hip + vec3{sx * 0.11f, 0.f, 0.f};
+            vec3 knee = sport ? vec3{sx * 0.20f, 0.72f, hip.z - 0.38f} : cruiser ? vec3{sx * 0.24f, 0.78f, hip.z - 0.50f}
+                              : vec3{sx * 0.18f, 0.68f, hip.z - 0.40f};
+            vec3 foot = sport ? vec3{sx * 0.19f, 0.36f, hip.z + 0.05f} : cruiser ? vec3{sx * 0.30f, 0.30f, hip.z - 0.75f}
+                              : vec3{sx * 0.13f, 0.34f, hip.z - 0.42f};
+            beam(m, h, knee, 0.14f, 0.15f, suit);
+            beam(m, knee, foot, 0.11f, 0.12f, suit);
+            vec3 shoulder = sh + vec3{sx * 0.18f, -0.04f, 0.f};
+            beam(m, shoulder, c.barEnd(sx), 0.09f, 0.09f, suitTrim);
+        }
+        beam(m, hip, sh, 0.34f, 0.24f, suit);
+        vec3 up = normalize(sh - hip);
+        scenery::blob(m, sh + up * 0.20f + vec3{0.f, 0.02f, -0.04f}, {0.14f, 0.14f, 0.15f}, [](int) { return 1.f; }, helmet);
     }
 
     // a wheel: a 16-sided drum about x, the tread dark, the faces a lighter rim and darker tyre wall

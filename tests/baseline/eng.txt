@@ -14,3 +14,8 @@ launch-notc        maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 
 powerslide         maxlat   7.73 m  off-asphalt  38.0 %  maxslip 127.0 deg  top  22.5 km/h
 powerslide-catch   maxlat   7.75 m  off-asphalt  74.0 %  maxslip 125.3 deg  top  22.5 km/h
 liftoff            maxlat  51.04 m  off-asphalt  35.0 %  maxslip   2.1 deg  top  87.8 km/h
+auto-s1000rr       maxlat   2.53 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 303.3 km/h  wheelie 0 deg
+auto-road-glide    maxlat   2.45 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 191.8 km/h  wheelie 0 deg
+auto-mxking        maxlat   2.23 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 120.3 km/h  wheelie 0 deg
+bike-launch        maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 175.2 km/h  wheelie 0 deg
+bike-wheelie       maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 144.6 km/h  wheelie 78 deg

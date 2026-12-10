@@ -5,12 +5,21 @@
 // angle (the front's less the steering) and push sideways along a curve that peaks at slipPeak and
 // falls off a little past it, up to what that axle can grip: mu times its load (the static split,
 // shifted forward under braking and back under power), less the force it already passes along the
-// road (drive on the driven wheels, braking by the bias, a locked rear under the handbrake). The
+// road (drive on the driven wheels, braking by the bias). The
 // sideways forces turn the path; their moment about the centre of mass turns the body. So a front
 // that runs out first understeers, a rear that runs out first (lifting or braking mid-turn, too much
-// power, the handbrake) lets the tail come round, and opposite lock catches it. Below a walking pace
+// power) lets the tail come round, and opposite lock catches it. Below a walking pace
 // the car follows its wheels. The steering is assisted (full keys ask for the grip that is left) or
 // manual (full lock at any speed). Stability control brakes single wheels for a yaw moment.
+//
+// Bikes (eng_game's bikeTurn and wheelies): arcade riding, not the tyre model. The keys turn the bike
+// at a rate (holding one keeps turning it; let go and it keeps pointing where it got to), on the bars'
+// own curve up to a sideways pull of 1.1 g or the grip (half with the front wheel up); the nose
+// follows the path and the lean is only drawn, so nothing slides. Wheelies: the bike and rider pivot
+// about the rear tyre's contact patch, the drive lifting the front through the centre of mass's
+// height and gravity holding it down, balanced so the front lifts at the acceleration engine_sim's
+// wheelie control holds the bike to; past ~95 degrees it loops over (in drive that costs most of the
+// speed, as in eng_game's Free Ride; the host applies it).
 //
 // What is drive's, not eng_game's:
 // - the grip: mu is drive's surface (asphalt, gravel shoulder, grass) times the body's grip, the
@@ -18,7 +27,7 @@
 // - engine_sim's hooks as drive already uses them, in place of eng_game's knocks on the speed:
 //   wheelspin is engine_sim's own (tyreSlip: tractionPeak is the driven axles' grip, and a wheel
 //   spinning past the curve's peak leaves its axle no cornering grip); traction control trims the fuel
-//   (hostTrim, drive's slip controller, in src/dynamics.hpp) instead of cutting the pedal; the cornering drag, the locked rears, stability control's braked
+//   (hostTrim, drive's slip controller, in src/dynamics.hpp) instead of cutting the pedal; the cornering drag, stability control's braked
 //   wheel and the push lost to a slide are forces in drive.extraResist (eng_game gave them to the
 //   grade or took them off the speed); the brakes are drive.P.brakeDecel, capped by the grip;
 // - one step per chassis step (1 kHz) instead of eng_game's 8 sub-steps of a frame;
@@ -48,6 +57,8 @@ struct handlingParams {
     double gripScale = 1.0;    // the body's tyres (drive's)
     double downforce = 0.0;    // N per (m/s)^2 (drive's)
     double fullLock = 0.6;     // rad at the road wheel
+    bool bike = false;         // eng_game's arcade bike instead of the two axles
+    double wheelieLift = 0.0;  // m/s^2: where the front lifts (engine_sim's wheelieAccel; 0: eng_game's 1.05 g)
     double slipStiffness = 25.0;  // engine_sim's curve: N per unit slip ratio per N of the peak / mu (drive's;
                                   // the push peaks near 10 % slip and falls to ~70 % spinning freely)
     static constexpr double ESC_POWER = 2.0;  // stability control's yaw moment against its usual one-wheel braking
@@ -70,7 +81,12 @@ public:
     double gripUse = 0.0, slide = 0.0, mu = 1.0;
     double rearUse = 0.0, frontUse = 0.0;
     double gripUsed = 0.0;  // the driven axles' grip used, along and across (1: all of it)
-    bool sliding = false, drifting = false, wheelspin = false, handbrake = false, escActive = false, tailOut = false;
+    bool sliding = false, drifting = false, wheelspin = false, escActive = false, tailOut = false;
+    // a bike: the lean (drawn only, rad, + left: drive's sign, as eng_game's), the wheelie (the front's
+    // lift about the rear patch, rad) and its rate; looped: it went over this step (for the host)
+    double lean = 0.0, wheelie = 0.0, wheelieRate = 0.0;
+    bool looped = false;
+    double aMeas = 0.0, vPrev = 0.0;  // the acceleration along the path, measured from the speed (eng_game's)
     double s = 0.0, lateral = 0.0;
     surface ground = surface::asphalt;
     // for engine_sim, after each step
@@ -85,11 +101,12 @@ public:
         yaw = psi = -c.heading;
         yawRate = steerIn = steerAng = slipF = slipR = aLat = 0.0;
         sliding = drifting = wheelspin = false;
+        lean = wheelie = wheelieRate = 0.0;
         keyGrip = -1.0;
         s = sAt;
         lateral = offset;
     }
-    void stop() { yawRate = aLat = 0.0; psi = yaw; }
+    void stop() { yawRate = aLat = lean = wheelie = wheelieRate = 0.0; psi = yaw; }
 
     float wheelbase() const { return static_cast<float>(P.wheelbase); }
     // the body's angle off its path (+: the nose to the right of where it is going)
@@ -117,6 +134,15 @@ public:
         const double extra = P.slipPeak * ((1.0 - std::sqrt(1.0 - use)) - (1.0 - std::sqrt(1.0 - use / P.rearGrip)));
         return std::min(lock, std::atan(P.wheelbase * aKeys / std::max(v * v, 1.0)) + extra);
     }
+    // a bike: rad/s that full steering turns it at speed sp (the bars' curve, or the pull it may have)
+    double bikeTurnMax(double sp) const {
+        const double aMax = std::min(BIKE_TURN_G, mu) * 9.81 * (wheelie > 0.05 ? 0.5 : 1.0);
+        return std::min(sp * std::tan(P.fullLock) / P.wheelbase, aMax / std::max(sp, 0.5));
+    }
+    static constexpr double BIKE_TURN_G = 1.1;    // the most sideways pull, x g
+    static constexpr double BIKE_MAX_LEAN = 0.8;  // rad (~45 degrees): the most it is drawn leaned
+    static constexpr double WHEELIE_COG_H = 0.70; // m: bike and rider's centre of mass above the road
+    static constexpr double WHEELIE_LOOP = 95.0 * 3.14159265358979 / 180.0;  // rad: past this it is over
     // the understeer gradient at small pulls (rad of steer per g), from the same tyre curve
     double understeer() const { return P.slipPeak * 0.5 * (1.0 - 1.0 / P.rearGrip) / std::max(mu, 0.1); }
 
@@ -132,7 +158,7 @@ public:
     // accel: engine_sim's acceleration (drive.accel); tyreForce: what its driven tyres push with (N);
     // slipRatio: theirs; braking: the brake is held; baseBrake: engine_sim's own brakeDecel figure
     void step(double dt, double v, double mass, double input, const road &rd, double accel, double tyreForce,
-              double slipRatio, bool braking, bool hbIn, double baseBrake) {
+              double slipRatio, bool braking, double baseBrake) {
         const double g = 9.81;
         const double sp = std::fabs(v);
 
@@ -147,15 +173,19 @@ public:
         // the brakes, eng_game's: engine_sim's made 30 % stronger, capped by the grip (never below 0.8's)
         brakeDecel = std::min(1.3 * baseBrake, 0.95 * std::max(mu, 0.8) * g);
         aLong += (std::clamp(accel, -30.0, 30.0) - aLong) * std::min(1.0, dt / 0.12);
+        if (dt > 0.0) aMeas += (std::clamp((v - vPrev) / dt, -40.0, 40.0) - aMeas) * std::min(1.0, dt / 0.12);
+        vPrev = v;
 
         // the keys are on/off: the steering turns in at a finite rate and comes back faster
         const double goal = -input;
         bool easing = goal * steerIn < 0.0 || std::fabs(goal) < std::fabs(steerIn);
-        double rate = easing ? 8.0 : 4.0;
+        double rate = P.bike ? (easing ? 12.0 : 7.0) : (easing ? 8.0 : 4.0);  // a bike's quicker
         steerIn += std::clamp(goal - steerIn, -rate * dt, rate * dt);
 
         resist = surfaceRolling(ground) * mass * g;  // soft ground (drive's)
-        double drag = carTurn(dt, v, sp, mass, tyreForce, slipRatio, braking, hbIn);
+        double drag = P.bike ? bikeTurn(dt, v, sp, mass, slipRatio) : carTurn(dt, v, sp, mass, tyreForce, slipRatio, braking);
+        looped = false;
+        if (P.bike) wheelies(dt);
 
         // keep the angles within a turn (the body's heading moves with the path's)
         if (std::fabs(psi) > PI) {
@@ -192,8 +222,59 @@ private:
         return (slip > 0.0 ? -1.0 : 1.0) * cap * f;
     }
 
+    // a bike: eng_game's arcade steering (see the top); returns no drag
+    double bikeTurn(double dt, double v, double sp, double mass, double slipRatio) {
+        const double g = 9.81, L = P.wheelbase, vt = std::max(sp, 0.5);
+        // engine_sim's rear wheel may push up to mu times all the weight: under power the load goes back
+        // until, at the wheelie, the rear carries it all. (Its load as it builds would be a trap: a tyre
+        // spinning from a standstill pushes less, so the load never comes back to it. eng_game's bikes
+        // cannot spin at all; here, on asphalt the wheelie comes first, and loose ground still spins it)
+        const double gEff = g + P.downforce * v * v / std::max(mass, 1.0);
+        tractionPeak = std::max(mu * gEff * mass, 1.0);
+        tractionStiffness = P.slipStiffness * tractionPeak / std::max(mu, 0.05);
+        const double Cx = 1.6, kappaPeak = std::tan(PI / (2.0 * Cx)) * Cx * mu / P.slipStiffness;
+        wheelspin = std::fabs(slipRatio) > 1.05 * kappaPeak && sp > 0.5;
+        // + to the rider's right; reversing turns the path the other way
+        double turn = steerIn * bikeTurnMax(sp) * (v < 0.0 ? -1.0 : 1.0);
+        if (sp < 0.3) turn = 0.0;
+        psi += turn * dt;
+        yaw = psi;
+        yawRate = turn;
+        aLat = v * turn;
+        steerAng = std::clamp(std::atan(L * turn / (v < 0.0 ? -vt : vt)), -P.fullLock, P.fullLock);
+        // leaned into the turn as far as the pull needs (drawn only)
+        const double leanGoal = -std::clamp(std::atan(aLat / g), -BIKE_MAX_LEAN, BIKE_MAX_LEAN);
+        lean += (leanGoal - lean) * std::min(1.0, dt * 10.0);
+        slipF = slipR = gripUse = 0.0;
+        sliding = drifting = escActive = tailOut = false;
+        return 0.0;
+    }
+
+    // a bike's wheelies (eng_game's, see the top). The drive's acceleration lifts the front through the
+    // centre of mass's height, gravity holds it down through its distance ahead of the rear patch
+    void wheelies(double dt) {
+        const double g = 9.81, h = WHEELIE_COG_H, lift = P.wheelieLift > 0.0 ? P.wheelieLift : 1.05 * g, b = h * lift / g;
+        const double inertia = b * b + h * h + 0.6;  // about the patch, per kg (gyration ~0.75 m: bike, rider, spinning rear wheel)
+        const double c = std::cos(wheelie), sn = std::sin(wheelie);
+        const double moment = aMeas * (h * c + b * sn) - g * (b * c - h * sn);  // per kg, nose up
+        const double acc = (moment - 2.0 * wheelieRate) / inertia;  // damped by the rider's body and the suspension
+        if (wheelie <= 0.0 && acc <= 0.0) {
+            // on both wheels: a hard landing bounces a little
+            wheelieRate = wheelieRate < -1.5 ? wheelieRate * -0.15 : 0.0;
+            wheelie = 0.0;
+        } else {
+            wheelieRate += acc * dt;
+            wheelie = std::max(0.0, wheelie + wheelieRate * dt);
+            if (wheelie <= 0.0) wheelieRate = wheelieRate < -1.5 ? wheelieRate * -0.15 : 0.0;
+        }
+        if (wheelie > WHEELIE_LOOP) {
+            looped = true;
+            wheelie = wheelieRate = 0.0;  // the host takes most of the speed; back on both wheels
+        }
+    }
+
     // the two axles; returns the tyres' drag along the path (m/s^2)
-    double carTurn(double dt, double v, double sp, double mass, double tyreForce, double slipRatio, bool braking, bool hbIn) {
+    double carTurn(double dt, double v, double sp, double mass, double tyreForce, double slipRatio, bool braking) {
         const double g = 9.81;
         double avail = availGrip();
         // the driver feels the grip change over ~0.3 s; a slide is felt at once (and eased off)
@@ -203,9 +284,7 @@ private:
         // opposite lock: steering against a slide (toward the path) gets as much as the slide's angle
         // and a little more, to catch it
         double slipNow = bodySlip();
-        handbrake = hbIn && sp > 0.5;
         if (steerIn * slipNow < 0.0) lockNow = std::max(lockNow, std::min(P.fullLock, std::fabs(slipNow) + 0.05));
-        if (handbrake) lockNow = std::max(lockNow, 0.6 * P.fullLock);  // yanking it round on purpose
         steerAng = steerIn * lockNow;
 
         // the axles: where the centre of mass sits between them, and the loads on them (per unit mass,
@@ -237,15 +316,13 @@ private:
         wheelspin = spinning > 0.05 && sp > 0.5;
         if (df > 0.001) fxF = std::max(fxF, spinning * mu * nF);
         if (df < 0.999) fxR = std::max(fxR, spinning * mu * nR);
-        if (handbrake) fxR = 0.95 * mu * nR;  // locked: nearly all of the rear's grip goes along the road
         auto sideCap = [&](double n, double fx) { double m = mu * n; return std::sqrt(std::max(m * m - fx * fx, 0.01 * m * m)); };
-        const double capF = sideCap(nF, fxF), capR = handbrake ? 0.3 * mu * nR : P.rearGrip * sideCap(nR, fxR);
-        if (handbrake && sp > 1.0) resist += fxR * mass;  // the locked rears brake
+        const double capF = sideCap(nF, fxF), capR = P.rearGrip * sideCap(nR, fxR);
         double lastFF = 0.0, lastFR = 0.0;
 
         // stability control: braking single wheels gives a yaw moment that keeps the body turning with
-        // its path, so the tail can't run away (not while the handbrake is held)
-        const bool esc = stabilityControl && !handbrake && v > 6.0;
+        // its path, so the tail can't run away
+        const bool esc = stabilityControl && v > 6.0;
         const double escMax = P.ESC_POWER * 0.35 * mu * g * 0.8 / k2;
         const double vt = std::max(sp, 0.5);
         const double vs = v < 0.0 ? -vt : vt;  // signed: a sideways pull turns the path the other way reversing
@@ -309,22 +386,19 @@ private:
         escActive = escUse > 0.05;
         if (escUse > 0.0 && sp > 1.0) resist += mass * 0.35 * mu * g * escUse;  // the braked wheel
         // the driven axles' grip used, along and across together (the friction circle)
-        if (!handbrake) {
-            rearUse = std::hypot(std::max(0.0, driveR), lastFR) / std::max(P.rearGrip * mu * nR, 0.1);
-            frontUse = std::hypot(std::max(0.0, driveF), lastFF) / std::max(mu * nF, 0.1);
-        }
+        rearUse = std::hypot(std::max(0.0, driveR), lastFR) / std::max(P.rearGrip * mu * nR, 0.1);
+        frontUse = std::hypot(std::max(0.0, driveF), lastFF) / std::max(mu * nF, 0.1);
         // how hard the tyres work: the larger slip angle against their peak
         gripUse = std::max(std::fabs(slipF), std::fabs(slipR)) / P.slipPeak;
         if (!sliding && gripUse > 1.05 && sp > 8.0) sliding = true;  // (not the scrub of full lock at a crawl)
         else if (sliding && (gripUse < 0.9 || sp < 6.0)) sliding = false;
-        if (handbrake && sp > 4.0) sliding = true;
         drifting = sp > 5.0 && std::fabs(bodySlip()) > 0.12;
 
         // for traction control (in src/dynamics.hpp: eng_game cut the pedal at once, but drive's fuel
         // trim acts a combustion late, so drive's slip controller runs it, told what eng_game watched):
         // how much of the driven axles' grip is used, and the tail stepping out under power
         gripUsed = std::max(driveR > 0.2 ? rearUse : 0.0, driveF > 0.2 ? frontUse : 0.0);
-        tailOut = df < 0.999 && std::fabs(slipR) > 1.05 * P.slipPeak && driveR > 0.3 && !handbrake;
+        tailOut = df < 0.999 && std::fabs(slipR) > 1.05 * P.slipPeak && driveR > 0.3;
         return std::max(0.0, -aAlong);
     }
 };

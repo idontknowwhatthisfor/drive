@@ -74,7 +74,7 @@ struct options {
     double steerAfter = -1.0, steerThen = 0.0;  // scripted runs: after this many s, hold the steering here
     bool manualSteer = false;  // eng: full lock at any speed instead of the assisted steering
     bool esc = true;           // eng: stability control
-    double handbrakeFrom = -1.0, handbrakeTo = -1.0;  // scripted runs: hold the handbrake between these s
+    bool wheelieControl = true;  // bikes: engine_sim's wheelie control (B)
 };
 
 const char *SOUND_MODES[] = {"mono", "stereo", "muted"};
@@ -85,14 +85,14 @@ void usage(std::FILE *out) {
                  "             [--units metric|imperial] [--sound mono|stereo] [--no-hud]\n"
                  "             [--no-tc] [--time hh:mm] [--day-minutes m] [--no-shadows] [--no-settings]\n"
                  "             [--then id[:variant]] [--menu] [--reverse] [--lift s] [--steer-after s x]   (scripted: change engine halfway, show the picker, R)\n"
-                 "             [--manual-steer] [--no-esc] [--handbrake from to]\n"
+                 "             [--manual-steer] [--no-esc] [--no-wheelie-control]\n"
                  "       drive --list | --selftest [--seed n]\n"
                  "keys:  W throttle   S brake   A/D steer (or the arrows)   Space starter\n"
                  "       C clutch   E/Q gear up/down   T automatic/manual   Z sport (auto) or NORMAL/DCT (manual)\n"
                  "       P autosteer   R back on the road   Backspace restart the engine   I ignition\n"
                  "       V camera (orbit: drag with the mouse, wheel to zoom)   M sound: stereo, muted, mono\n"
                  "       U km/h or mph   H HUD   K leveller   O speaker voicing   X traction control\n"
-                 "       Left Shift handbrake   Y stability control   L assisted/manual steering\n"
+                 "       Y stability control   L assisted/manual steering   B wheelie control (bikes)\n"
                  "       N an hour later (Shift+N earlier)   G shadows   - and = volume   Tab engines   Esc quit\n"
                  "settings: kept in " + settings::path() + " (not for --frames runs)\n").c_str(), out);
 }
@@ -122,6 +122,7 @@ options fromSettings(const std::map<std::string, std::string> &kv) {
     get("day-minutes", [&](const std::string &v) { o.dayMinutes = std::max(0.0, std::stod(v)); });
     get("steering", [&](const std::string &v) { o.manualSteer = v == "manual"; });
     get("stability-control", [&](const std::string &v) { o.esc = v != "off"; });
+    get("wheelie-control", [&](const std::string &v) { o.wheelieControl = v != "off"; });
     return o;
 }
 
@@ -178,10 +179,7 @@ options parseArgs(int argc, char **argv, options o = {}) {
         else if (a == "--lift") o.lift = std::stod(next());
         else if (a == "--manual-steer") o.manualSteer = true;
         else if (a == "--no-esc") o.esc = false;
-        else if (a == "--handbrake") {
-            o.handbrakeFrom = std::stod(next());
-            o.handbrakeTo = std::stod(next());
-        }
+        else if (a == "--no-wheelie-control") o.wheelieControl = false;
         else if (a == "--steer-after") {
             o.steerAfter = std::stod(next());
             o.steerThen = std::clamp(std::stod(next()), -1.0, 1.0);
@@ -237,14 +235,11 @@ int main(int argc, char **argv) {
     exhaustLayout soundLayout;
     carShape shape;
     double theta0 = 0.0;
+    bool wheelieControl = opt.wheelieControl;  // a bike's (engine_sim's): kept across a change of engine
     double fullBrakeDecel = 8.0;  // the car's brakes on full grip (engine_sim's figure); the chassis gives less in a corner
     std::unique_ptr<engineSound> snd;
     cameraRig cam;
     auto setupEngine = [&](const engineType &t) -> bool {
-        if (t.bike) {
-            std::fprintf(stderr, "%s: bikes come in a later phase; pick a car engine (drive --list)\n", t.name);
-            return false;
-        }
         engineModel e;
         try {
             validateDrivetrain(t.drive());
@@ -262,6 +257,7 @@ int main(int argc, char **argv) {
         // the driven wheels slip: engine_sim's drivetrain gives them their own speed, the chassis the grip
         sim.drive.tyreSlip = true;
         sim.drive.vWheel = sim.drive.v;
+        sim.drive.wheelieControl = wheelieControl;
         fullBrakeDecel = sim.drive.P.brakeDecel;
         shape = shapeFor(t, sim.drive.P);
         // sound. In stereo each source sits where it is in the car (car space in mm: x right, y up, z
@@ -304,14 +300,13 @@ int main(int argc, char **argv) {
         }
         if (!setupEngine(*t)) return 1;
     }
-    // what the picker offers: every car engine and each of its versions
+    // what the picker offers: every engine (cars and bikes) and each of its versions
     struct pick {
         const engineType *t;
         std::string id, variant, label;
     };
     std::vector<pick> picks;
     for (const engineType *t : engineTypes()) {
-        if (t->bike) continue;
         picks.push_back({t, t->id, "", t->summary});
         for (const engineVariant &v : t->variants) picks.push_back({&v.type(), t->id, v.name, std::string("  ") + v.name + " version"});
     }
@@ -384,6 +379,8 @@ int main(int argc, char **argv) {
         c.driveFront = shape.driveFront;
         c.grip = shape.grip;
         c.downforce = shape.downforce;
+        c.bike = shape.bike;
+        c.wheelieLift = sim.drive.P.wheelieAccel;
         engGameChassis(typeId, c);
         body.fit(c);
         cam.bonnetEye = shape.bonnetEye();
@@ -424,6 +421,7 @@ int main(int argc, char **argv) {
             {"volume", vol}, {"time", hr}, {"day-minutes", dm},
             {"steering", body.eng.manualSteer ? "manual" : "assisted"},
             {"stability-control", body.eng.stabilityControl ? "on" : "off"},
+            {"wheelie-control", wheelieControl ? "on" : "off"},
         };
         if (!settings::save(settings::path(), kv)) std::fprintf(stderr, "drive: cannot write %s\n", settings::path().c_str());
     };
@@ -465,6 +463,7 @@ int main(int argc, char **argv) {
     listenerPose listener;
     listener.eye = cam.chaseReference() * 1000.f;
     bool autosteer = opt.autosteer;
+    bool bikeClutchLaunch = false;  // a bike in manual: the auto clutch is letting out to pull away
     const int CHASSIS_EVERY = 40;  // engine steps per chassis step: 1 kHz
     int engineSteps = 0;
     double steerInput = 0.0;
@@ -540,7 +539,27 @@ int main(int argc, char **argv) {
                 }
                 case K::E: sim.drive.requestShift(+1, sim.time); break;
                 case K::Q: sim.drive.requestShift(-1, sim.time); break;
-                case K::T: sim.drive.setAutomatic(!sim.drive.automatic, sim.rpm(), sim.time); break;
+                case K::T: {
+                    const bool toManual = sim.drive.automatic;
+                    sim.drive.setAutomatic(!sim.drive.automatic, sim.rpm(), sim.time);
+                    // a bike's manual starts in neutral; on the move that leaves it coasting, so it keeps
+                    // the gear that suits the road speed (eng_game's)
+                    if (toManual && type->bike && std::fabs(sim.drive.v) > 1.0) {
+                        sim.drive.gear = sim.drive.targetGear = sim.drive.pickGear();
+                        sim.drive.clutch = 1.0;
+                    }
+                    bikeClutchLaunch = false;
+                    break;
+                }
+                case K::B:
+                    if (!type->bike) {
+                        say("wheelie control: bikes only");
+                        break;
+                    }
+                    wheelieControl = sim.drive.wheelieControl = !wheelieControl;
+                    say(sim.drive.P.wheelieAccel <= 0.0 ? "this bike has no wheelie control"
+                        : wheelieControl ? "wheelie control on" : "wheelie control off");
+                    break;
                 case K::Z: sim.drive.toggleMode(sim.time); break;
                 case K::I: sim.ignition = !sim.ignition; break;
                 case K::R: {  // back on the road: the nearest point of the right-hand lane, heading along it
@@ -636,7 +655,31 @@ int main(int argc, char **argv) {
                                               : held(K::W) || held(K::Up) ? 1.0 : 0.0;
         sim.drive.brake = held(K::S) || held(K::Down);
         sim.drive.clutchPedal = held(K::C);
-        const bool handbrakeIn = held(K::LShift) || (opt.handbrakeFrom >= 0.0 && runTime >= opt.handbrakeFrom && runTime < opt.handbrakeTo);
+        if (type->bike) {
+            // wheelie control also watches the pitch (as a real one's IMU does): engine_sim's trims the
+            // drive to the lift's threshold, which in 1st cannot stop a front already coming up
+            if (sim.drive.wheelieOn() && body.wheelie > 0.01) sim.pedalTarget *= std::clamp(1.0 - (body.wheelie - 0.01) * 12.0, 0.0, 1.0);
+            // in manual the rider works the lever for you at low speed (eng_game's): in when stopped or
+            // rolling off, out once the revs are up, in again before a stall, and down to 1st when stopped
+            if (!sim.drive.automatic && sim.drive.gear != 0) {
+                const double rpm = sim.rpm(), idle = sim.P.idleRpm;
+                bool in;
+                if (std::fabs(sim.drive.v) < 3.0) {
+                    if (sim.pedalTarget < 0.05) bikeClutchLaunch = false;
+                    else if (!bikeClutchLaunch && rpm > idle + 1800.0) bikeClutchLaunch = true;
+                    if (bikeClutchLaunch && rpm < idle + 400.0) bikeClutchLaunch = false;
+                    in = !bikeClutchLaunch;
+                } else {
+                    bikeClutchLaunch = false;
+                    in = sim.pedalTarget < 0.05 && rpm < idle * 1.15;
+                }
+                if (in && !sim.drive.clutchPedal && sim.drive.gear > 1 && std::fabs(sim.drive.v) < 0.5 && sim.drive.clutch < 0.1 && sim.drive.qsPhase == 0)
+                    sim.drive.gear = sim.drive.targetGear = 1;
+                sim.drive.clutchPedal = sim.drive.clutchPedal || in;
+            } else {
+                bikeClutchLaunch = false;
+            }
+        }
 
         // steering: the keys, a held value, or the autosteer's pure pursuit of a point in the lane ahead
         if (autosteer) {
@@ -656,6 +699,8 @@ int main(int argc, char **argv) {
             double want = std::atan(kappa * body.wheelbase()) * 1.15 + body.understeer() * u * u * kappa / 9.81;
             double lock = body.lockAt(u);
             steerInput = std::clamp(want / lock, -1.0, 1.0);
+            // a bike's keys ask for a rate of turn: the curve's, at this speed
+            if (body.bike()) steerInput = std::clamp(kappa * u / std::max(body.bikeTurnMax(u), 0.05), -1.0, 1.0);
 
             // and a speed limit for the curves ahead: at each point within braking distance, the speed
             // its curve allows (CORNER_G of grip) plus what braking at BRAKE_G gains on the way there
@@ -687,7 +732,11 @@ int main(int argc, char **argv) {
         while (physAccum >= PHYS_DT) {
             if (engineSteps++ % CHASSIS_EVERY == 0) {
                 const double cdt = CHASSIS_EVERY * PHYS_DT;
-                body.step(cdt, sim, steerInput, rd, fullBrakeDecel, handbrakeIn);
+                body.step(cdt, sim, steerInput, rd, fullBrakeDecel);
+                if (body.loopedOut) {
+                    body.loopedOut = false;
+                    say("LOOPED IT!");
+                }
                 double slip = sim.drive.slipRatio();
                 tyres.set(sim.drive.v, body.slipFront, body.slipRear, slip, static_cast<int>(body.ground));
             }
@@ -728,7 +777,11 @@ int main(int argc, char **argv) {
             rollS.step(gBank - 0.006 * body.latAccel, dt, 0.035);
         }
         const dvec3 carPos = {body.x, heave.x, body.z};
-        const mat4 bodyTurn = rotateY(carYaw) * rotateX(static_cast<float>(pitchS.x)) * rotateZ(static_cast<float>(rollS.x));
+        // a bike leans into the turn (its own lean, not the car's roll) and wheelies about the rear patch
+        const float zRear = shape.rearAxleZ(), wheelieA = static_cast<float>(body.wheelie);
+        const mat4 bodyTurn = shape.bike ? rotateY(carYaw) * rotateX(static_cast<float>(pitchS.x)) * rotateZ(static_cast<float>(body.lean)) *
+                                               translate({0.f, 0.f, zRear}) * rotateX(wheelieA) * translate({0.f, 0.f, -zRear})
+                                         : rotateY(carYaw) * rotateX(static_cast<float>(pitchS.x)) * rotateZ(static_cast<float>(rollS.x));
         carPose pose{carPos, carYaw, bodyTurn};
         frameView view = cam.update(pose, sim.drive.v, static_cast<float>(dt),
                                     static_cast<float>(size.x) / static_cast<float>(std::max(size.y, 1u)),
@@ -774,6 +827,10 @@ int main(int argc, char **argv) {
         }
         const float groundBank = static_cast<float>(std::atan((0.5 * (wheelGround[1] + wheelGround[3]) - 0.5 * (wheelGround[0] + wheelGround[2])) / shape.track));
         auto drawCar = [&]() {
+            if (shape.bike) {
+                car.drawBike(ren, carModelMat, static_cast<float>(rollFront), static_cast<float>(rollRear), static_cast<float>(body.steer));
+                return;
+            }
             car.draw(ren, carModelMat, wheelAt, rotateY(carYaw) * rotateZ(groundBank), static_cast<float>(rollFront),
                      static_cast<float>(rollRear), static_cast<float>(body.steer));
         };
@@ -858,10 +915,18 @@ int main(int argc, char **argv) {
             };
             if (!tractionControl) status("TC OFF (X)", red);
             else if (body.tcActing()) status("TC", amber);
-            if (!body.eng.stabilityControl) status("ESC OFF (Y)", red);
-            else if (body.escActing()) status("ESC", amber);
-            if (body.eng.manualSteer) status("MANUAL STEERING (L)", dim);
-            if (body.eng.handbrake) status("HANDBRAKE", amber);
+            if (type->bike) {
+                if (sim.drive.P.wheelieAccel > 0.0 && !wheelieControl) status("WHEELIE CONTROL OFF (B)", red);
+                if (body.wheelie > 0.05) {
+                    char w[48];
+                    std::snprintf(w, sizeof w, "WHEELIE %.0f deg", body.wheelie * 180.0 / PI);
+                    status(w, amber);
+                }
+            } else {
+                if (!body.eng.stabilityControl) status("ESC OFF (Y)", red);
+                else if (body.escActing()) status("ESC", amber);
+                if (body.eng.manualSteer) status("MANUAL STEERING (L)", dim);
+            }
             if (wallClock < noteUntil) hud.text(W * 0.5f, H * 0.22f, hudLayer::MEDIUM, note, white, 0.5f);
             if (sim.rpm() < 100.0 && !sim.starter && !menuOpen) hud.text(W * 0.5f, H * 0.32f, hudLayer::MEDIUM, "hold Space to start the engine", white, 0.5f);
             // bottom left: speed and distance
@@ -947,13 +1012,14 @@ int main(int argc, char **argv) {
             const roadSample h = rd.at(body.s);
             const char *ground = body.ground == surface::asphalt ? "asphalt" : body.ground == surface::gravel ? "gravel" : "grass";
             std::printf("t %5.1f s  s %7.0f m  %5.1f km/h  %5.0f rpm  gear %s  grade %+5.1f %%  radius %6s  lat %+6.2f m  "
-                        "steer %+5.1f deg  ay %4.1f  slip %+5.1f deg  yaw %+6.1f deg/s  vlat %+5.1f  spin %+5.2f  tc %.2f  drag %5.0f N  %s\n",
+                        "steer %+5.1f deg  ay %4.1f  slip %+5.1f deg  yaw %+6.1f deg/s  vlat %+5.1f  spin %+5.2f  tc %.2f  drag %5.0f N  %s%s\n",
                         sim.time, body.s, sim.drive.v * 3.6, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.grade * 100.0,
                         std::fabs(h.k) > 1e-6 ? std::to_string(static_cast<int>(1.0 / h.k)).c_str() : "-", body.lateral,
                         body.steer * 180.0 / PI, body.latAccel,
                         body.sideslip * 180.0 / PI,
                         body.yawRate * 180.0 / PI, body.vLat, sim.drive.slipRatio(), body.tcGain,
-                        sim.drive.extraResist, ground);
+                        sim.drive.extraResist, ground,
+                        type->bike ? ("  wheelie " + std::to_string(static_cast<int>(body.wheelie * 180.0 / PI))).c_str() : "");
         }
 
         frame++;

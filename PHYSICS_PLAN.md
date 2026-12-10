@@ -57,7 +57,8 @@ Departures from eng_game, found while porting (each in `src/handling.hpp`'s comm
 Phase 6 done too (2026-12-10): eng_game's handling is the only model. `src/car.hpp`, `--physics`
 and the `physics` setting are gone; the surface grip moved into `src/handling.hpp`. Phase 4's
 autosteer retune turned out to need only the path heading and the understeer figure (done with
-phase 3); its open items are below. Phase 5 (bikes) is still to do.
+phase 3); its open items are below. Phase 5 (bikes) done too: see PLAN.md, phase 8. The handbrake
+was removed (engine_sim's brake cannot lock the driven wheels).
 
 Phases 0-3 done (2026-12-10):
 - `tests/physics_checks.sh OUT [--physics old|eng]`: 16 scripted runs (eight cars on autosteer for
@@ -79,10 +80,9 @@ Open, for phase 4:
   (eng_game did forwards only); now it stays round within 14 m (old: 13 m).
 - Crawl at full lock: not a problem. The circle is 3.7-4.5 m in radius as before; the 12 m was how
   far the circle drifted from the centre line.
-- Handbrake on a rear-driven car with throttle: the rears are locked for the grip, but engine_sim's
-  driven wheels still spin up (it knows nothing of the handbrake). Locking them needs a new
-  engine_sim hook, a brake on the driven wheels: not done (only the existing hooks are used).
-- The settings round trip has not been run interactively (scripted runs skip the settings file).
+- Handbrake on a rear-driven car with throttle: engine_sim's driven wheels still spun up under it.
+  Resolved by removing the handbrake (the user's call).
+- The settings round trip: checked by the user, works.
 
 ## Decisions to make first (answered above)
 

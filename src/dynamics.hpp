@@ -9,6 +9,9 @@
 struct carLayout {  // what the car is, from its body (carShape) and its engine
     double wheelbase = 2.7, weightFront = 0.55, driveFront = 0.0, grip = 1.0, downforce = 0.0;
     double cogH = 0.5, slipPeak = 0.12;  // eng_game's, per engine (chassisFor)
+    double brakeFront = 0.65, rearGrip = 1.25, fullLock = 0.6;
+    bool bike = false;
+    double wheelieLift = 0.0;  // engine_sim's wheelieAccel
 };
 
 // eng_game's centre-of-mass heights and tyre peaks per engine (chassisFor in its game/models.hpp);
@@ -16,6 +19,10 @@ struct carLayout {  // what the car is, from its body (carShape) and its engine
 inline void engGameChassis(const std::string &id, carLayout &c) {
     auto is = [&](const char *p) { return id.rfind(p, 0) == 0; };
     c.slipPeak = 0.12;
+    if (c.bike) {
+        c.cogH = 0.70; c.slipPeak = 0.15; c.brakeFront = 0.7; c.rearGrip = 1.1; c.fullLock = 0.45;
+        return;
+    }
     if (is("inline4")) c.cogH = 0.55;
     else if (is("rs3")) c.cogH = 0.50;
     else if (is("rb26")) c.cogH = 0.48;
@@ -43,6 +50,8 @@ public:
     double sideslip = 0.0;      // rad: the motion's angle off the nose, + left
     double groundSpeed = 0.0;   // m/s over the ground
     double tcGain = 1.0;        // the share of the fuel traction control lets burn
+    double lean = 0.0, wheelie = 0.0;  // a bike's (drawn): rad, + left; the front's lift, rad
+    bool loopedOut = false;     // a bike went over this frame (set by step, cleared by the host)
 
     void fit(const carLayout &c) {
         eng.P.wheelbase = c.wheelbase;
@@ -52,7 +61,14 @@ public:
         eng.P.downforce = c.downforce;
         eng.P.cogH = c.cogH;
         eng.P.slipPeak = c.slipPeak;
+        eng.P.brakeFront = c.brakeFront;
+        eng.P.rearGrip = c.rearGrip;
+        eng.P.fullLock = c.fullLock;
+        eng.P.bike = c.bike;
+        eng.P.wheelieLift = c.wheelieLift;
     }
+    bool bike() const { return eng.P.bike; }
+    double bikeTurnMax(double sp) const { return eng.bikeTurnMax(sp); }
 
     void placeOnRoad(const road &rd, double sAt, double offset) {
         eng.placeOnRoad(rd, sAt, offset);
@@ -74,13 +90,22 @@ public:
     double groundAt(const road &rd, double right, double forward) const { return eng.groundAt(rd, right, forward); }
 
     // one chassis step: the handling, then engine_sim's hooks. fullBrakeDecel: engine_sim's own figure
-    void step(double cdt, engineSim &sim, double input, const road &rd, double fullBrakeDecel, bool handbrakeIn) {
+    void step(double cdt, engineSim &sim, double input, const road &rd, double fullBrakeDecel) {
         eng.step(cdt, sim.drive.v, sim.drive.mass(), input, rd, sim.drive.accel, sim.drive.tyreForce, sim.drive.slipRatio(),
-                 sim.drive.brake, handbrakeIn, fullBrakeDecel);
+                 sim.drive.brake, fullBrakeDecel);
+        if (eng.looped) {
+            // looped a wheelie over: back on both wheels with most of the speed gone (eng_game's Free Ride)
+            sim.drive.v *= 0.35;
+            sim.drive.vWheel *= 0.35;
+            loopedOut = true;
+        }
         sim.drive.extraResist = eng.resist;
         sim.drive.tractionPeak = eng.tractionPeak;
         sim.drive.tractionStiffness = eng.tractionStiffness;
         sim.drive.P.brakeDecel = eng.brakeDecel;
+        // traction control, bikes too (eng_game's bikes had none, but they could not spin: with
+        // engine_sim's wheelspin a bike without it spins up from a standstill and its tyre, pushing less
+        // than the front needs to lift, never wheelies)
         double cornering = std::min(1.0, std::fabs(eng.aLat) / (9.81 * eng.P.gripScale));
         tractionControlStep(cdt, sim, cornering, std::fabs(eng.bodySlip()) * 180.0 / PI, eng.tailOut);
         // the grade along the heading, over the wheelbase, loads the engine
@@ -124,5 +149,7 @@ private:
         vLat = v * std::sin(sideslip);
         pathYaw = eng.drivePath();
         groundSpeed = std::fabs(v);
+        lean = eng.lean;
+        wheelie = eng.wheelie;
     }
 };
