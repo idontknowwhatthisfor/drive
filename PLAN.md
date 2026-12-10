@@ -50,7 +50,8 @@ drive/
     road.hpp          curvature profile, smoothed height, corridor, chunk streaming, road meshes and
                       posts, closest-point queries
     scenery.hpp       tree and rock meshes; seeded placement per tile (drawn instanced)
-    car.hpp           chassis model: position, heading, yaw rate, slip; ties to engineSim
+    handling.hpp      eng_game's handling: two axles, path and body heading, steering, ESC (phase 7)
+    dynamics.hpp      ties the handling to engineSim: its hooks, traction control, what drive.cpp reads
     carmesh.hpp       body styles picked by engine, lofted low-poly bodies, wheels (no external assets)
     hud.hpp           text (a glyph atlas from engine_sim's Space Mono) and panels over the frame
 ```
@@ -65,7 +66,7 @@ frame (vsync):
   read input
   accumulate dt; while due:
       engineSim.step(PHYS_DT)              40 kHz, as engine_sim does; feeds engineAudio
-      every 40th step: car.step(1 ms)      lateral dynamics, position, heading, ground contact
+      every 40th step: body.step(1 ms)     lateral dynamics, position, heading, ground contact
   update world streaming (road chunks, terrain tiles) around the car
   set the audio listener from the camera
   render world, car, HUD
@@ -73,19 +74,22 @@ frame (vsync):
 
 ### How the car ties to the engine
 
-engine_sim's drivetrain stays the source of truth for **speed along the car's heading**: it already
-integrates clutch, gears, wheel inertia, rolling and air resistance. `car.hpp` adds what is sideways:
+engine_sim's drivetrain stays the source of truth for **the car's speed**: it integrates clutch,
+gears, the driven wheels' own speed (they can spin), rolling and air resistance. Since phase 7 that
+speed runs along the car's **path**, and `src/handling.hpp` (eng_game's handling) adds the rest:
 
-- **Kinematic bicycle model at low speed, dynamic bicycle model above ~5 m/s**: front steer angle, yaw
-  rate, sideways slip, linear-then-saturating tyre forces (a simple Pacejka-like curve), with the
-  grip from the surface (asphalt, gravel shoulder, grass).
+- **Two axles**: the body's heading and yaw rate, the path's direction, each axle's slip angle and its
+  sideways force up to mu times its load, less what it passes along the road (drive, brakes).
+- **Grip** from the surface (asphalt, gravel shoulder, grass) times the body's tyres, plus downforce.
 - **Grade**: each chassis step samples the ground under the front and rear axles and sets
   `drive.grade` from the pitch along the heading. Hills load the engine; you hear it.
-- **Cornering drag and off-road resistance**: a corner's tyre slip and grass cost speed. This needs one
-  small hook in engine_sim (see below), an extra resisting force on the drivetrain.
-- **Position**: integrate `drive.v` along the heading, plus the sideways slip velocity.
-- **No wheelspin or traction limit in phase 3**: `wheelForce` reaches the road in full. A friction circle
-  shared between drive and cornering comes in phase 6.
+- **Cornering drag, off-road resistance, the handbrake's locked rears and the stability control's
+  braked wheel**: forces in engine_sim's `drive.extraResist` (see below).
+- **Wheelspin**: the driven axles' grip is engine_sim's `tractionPeak` (change 2 below).
+- **Position**: integrate `drive.v` along the path.
+
+The text of phases 3 and 6 below describes drive's first chassis (`src/car.hpp`), which phase 7
+replaced; it is kept as the record of how drive got here.
 
 ### How drive builds against engine_simulator
 
@@ -364,6 +368,22 @@ Each phase ends with something runnable.
   differ by 4 and 1 pixels (at most 13 levels), the GPU noise seen in every run.
 - To improve: launches (0-100 slower than the real cars: the clutch's launch logic and the first
   burst of wheelspin); the autosteer drives with margin (0.45 g corners, 3.5 m/s^2 planned braking).
+
+### Phase 7: eng_game's handling (done)
+- drive's chassis (`src/car.hpp`, phases 3 and 6) replaced by the handling from `../eng_game`, copied
+  and fitted to drive: see PHYSICS_PLAN.md for the steps and every departure from eng_game. It uses
+  engine_sim's hooks as drive did (wheelspin, the fuel trim for traction control, `extraResist`,
+  `brakeDecel`, `grade`) and keeps drive's grip (surface times the body's tyres).
+- New: assisted steering (full keys ask for the grip that is left; L switches to manual, full lock
+  at any speed), stability control (Y), the handbrake (Left Shift). Settings `steering` and
+  `stability-control`; HUD lights ESC, MANUAL STEERING, HANDBRAKE.
+- `tests/physics_checks.sh`: 16 scripted runs; summaries in `tests/baseline/` (eng.txt now, old.txt
+  the first chassis).
+- Checked: eight cars on autosteer for 3 minutes, all on the asphalt (within 3.3 m of the centre,
+  sideslip under 4 degrees); parked still; the LaFerrari 0-100 km/h in 5.6 s from key-on (5.4 before).
+- To improve: reversing at full lock carries on far after the spin; at a crawl on full lock the
+  circle is wider; with the handbrake and throttle on a rear-driven car engine_sim still spins the
+  driven wheels.
 
 ### Later
 - Bikes: lean from the steering and speed, a rider, wheelies from engine_sim's wheelie control,

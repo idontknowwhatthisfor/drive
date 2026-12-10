@@ -1,0 +1,16 @@
+auto-rs3           maxlat   2.71 m  off-asphalt   0.0 %  maxslip   1.5 deg  top 262.1 km/h
+auto-laferrari     maxlat   2.76 m  off-asphalt   0.0 %  maxslip   2.4 deg  top 306.3 km/h
+auto-inline4       maxlat   2.45 m  off-asphalt   0.0 %  maxslip   1.4 deg  top 223.5 km/h
+auto-ca2006        maxlat   2.83 m  off-asphalt   0.0 %  maxslip   2.6 deg  top 312.5 km/h
+auto-agera-r       maxlat   2.92 m  off-asphalt   0.0 %  maxslip   2.7 deg  top 321.9 km/h
+auto-mustang-v6    maxlat   2.36 m  off-asphalt   0.0 %  maxslip   2.0 deg  top 244.1 km/h
+auto-lfa           maxlat   2.62 m  off-asphalt   0.0 %  maxslip   2.2 deg  top 287.7 km/h
+auto-rb26          maxlat   2.50 m  off-asphalt   0.0 %  maxslip   1.7 deg  top 251.3 km/h
+parked             maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top   0.0 km/h
+crawl-lock         maxlat   8.39 m  off-asphalt  43.3 %  maxslip  25.9 deg  top  20.7 km/h
+reverse-lock       maxlat  12.63 m  off-asphalt  76.7 %  maxslip  86.1 deg  top  22.6 km/h
+launch-tc          maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 200.8 km/h
+launch-notc        maxlat   1.75 m  off-asphalt   0.0 %  maxslip   0.0 deg  top 198.7 km/h
+powerslide         maxlat   9.11 m  off-asphalt  43.0 %  maxslip  85.6 deg  top  25.2 km/h
+powerslide-catch   maxlat   8.98 m  off-asphalt  76.0 %  maxslip  85.6 deg  top  24.4 km/h
+liftoff            maxlat  59.63 m  off-asphalt  36.7 %  maxslip  70.6 deg  top  90.0 km/h

@@ -1,7 +1,7 @@
 // drive: an endless procedural driving game on engine_sim's engine, drivetrain and sound.
 // A car with a body to suit its engine is driven along an endless generated road through rolling
 // land, woods and fields: engine_sim's drivetrain gives its speed and the driven wheels' (they can
-// spin), the chassis (src/car.hpp) its heading, sideslip and the tyres' shared grip, and the road and
+// spin), eng_game's handling (src/handling.hpp) its path, heading, slide and the tyres' grip, and the road and
 // land under it load the engine. Three cameras, the engine, tyres and wind heard in stereo from where
 // the camera is, a HUD, the time of day with the sun's shadows and the lamps at night, an engine
 // picker, and settings kept between runs. See PLAN.md.
@@ -31,7 +31,7 @@
 #include "src/sky.hpp"
 #include "src/settings.hpp"
 #include "src/road.hpp"
-#include "src/car.hpp"
+#include "src/dynamics.hpp"
 
 #include <SFML/Window.hpp>
 
@@ -72,6 +72,9 @@ struct options {
     bool reverse = false;      // scripted runs: select reverse at the start
     double lift = -1.0;        // scripted runs: let go of the throttle after this many s (--throttle)
     double steerAfter = -1.0, steerThen = 0.0;  // scripted runs: after this many s, hold the steering here
+    bool manualSteer = false;  // eng: full lock at any speed instead of the assisted steering
+    bool esc = true;           // eng: stability control
+    double handbrakeFrom = -1.0, handbrakeTo = -1.0;  // scripted runs: hold the handbrake between these s
 };
 
 const char *SOUND_MODES[] = {"mono", "stereo", "muted"};
@@ -82,12 +85,14 @@ void usage(std::FILE *out) {
                  "             [--units metric|imperial] [--sound mono|stereo] [--no-hud]\n"
                  "             [--no-tc] [--time hh:mm] [--day-minutes m] [--no-shadows] [--no-settings]\n"
                  "             [--then id[:variant]] [--menu] [--reverse] [--lift s] [--steer-after s x]   (scripted: change engine halfway, show the picker, R)\n"
+                 "             [--manual-steer] [--no-esc] [--handbrake from to]\n"
                  "       drive --list | --selftest [--seed n]\n"
                  "keys:  W throttle   S brake   A/D steer (or the arrows)   Space starter\n"
                  "       C clutch   E/Q gear up/down   T automatic/manual   Z sport (auto) or NORMAL/DCT (manual)\n"
                  "       P autosteer   R back on the road   Backspace restart the engine   I ignition\n"
                  "       V camera (orbit: drag with the mouse, wheel to zoom)   M sound: stereo, muted, mono\n"
                  "       U km/h or mph   H HUD   K leveller   O speaker voicing   X traction control\n"
+                 "       Left Shift handbrake   Y stability control   L assisted/manual steering\n"
                  "       N an hour later (Shift+N earlier)   G shadows   - and = volume   Tab engines   Esc quit\n"
                  "settings: kept in " + settings::path() + " (not for --frames runs)\n").c_str(), out);
 }
@@ -115,6 +120,8 @@ options fromSettings(const std::map<std::string, std::string> &kv) {
     get("volume", [&](const std::string &v) { o.volume = std::clamp(std::stod(v), 0.0, 2.0); });
     get("time", [&](const std::string &v) { o.hour = std::fmod(std::fmod(std::stod(v), 24.0) + 24.0, 24.0); });
     get("day-minutes", [&](const std::string &v) { o.dayMinutes = std::max(0.0, std::stod(v)); });
+    get("steering", [&](const std::string &v) { o.manualSteer = v == "manual"; });
+    get("stability-control", [&](const std::string &v) { o.esc = v != "off"; });
     return o;
 }
 
@@ -169,6 +176,12 @@ options parseArgs(int argc, char **argv, options o = {}) {
         else if (a == "--menu") o.menu = true;
         else if (a == "--reverse") o.reverse = true;
         else if (a == "--lift") o.lift = std::stod(next());
+        else if (a == "--manual-steer") o.manualSteer = true;
+        else if (a == "--no-esc") o.esc = false;
+        else if (a == "--handbrake") {
+            o.handbrakeFrom = std::stod(next());
+            o.handbrakeTo = std::stod(next());
+        }
         else if (a == "--steer-after") {
             o.steerAfter = std::stod(next());
             o.steerThen = std::clamp(std::stod(next()), -1.0, 1.0);
@@ -359,23 +372,27 @@ int main(int argc, char **argv) {
     }
     // the road, and the car on it: in the right-hand lane, 20 m along
     road rd(opt.seed);
-    chassis body;
+    vehicle body;
+    body.eng.manualSteer = opt.manualSteer;
+    body.eng.stabilityControl = opt.esc;
     // the car's body and the chassis's measures, from the shape (again after a change of engine)
     auto fitCar = [&]() {
         car.init(shape);
-        body.P.track = shape.track;
-        body.P.driveFront = shape.driveFront;
-        body.P.a = shape.wheelbase * (1.0 - shape.weightFront);
-        body.P.b = shape.wheelbase * shape.weightFront;
-        body.P.gripScale = shape.grip;
-        body.P.downforce = shape.downforce;
+        carLayout c;
+        c.wheelbase = shape.wheelbase;
+        c.weightFront = shape.weightFront;
+        c.driveFront = shape.driveFront;
+        c.grip = shape.grip;
+        c.downforce = shape.downforce;
+        engGameChassis(typeId, c);
+        body.fit(c);
         cam.bonnetEye = shape.bonnetEye();
     };
     fitCar();
-    bool tractionControl = opt.tc;
+    bool &tractionControl = body.tractionControl;
+    tractionControl = opt.tc;
     double hours = opt.hour;  // the time of day
     ren.shadows = opt.shadows;
-    double tcGain = 1.0, tcIntegral = 1.0;  // the traction control's share of the fuel it lets burn
     tyreSound tyres(1.0 / PHYS_DT);
     double rollFront = 0.0, rollRear = 0.0;  // the wheels' spin angles
     rd.update(20.0);
@@ -405,6 +422,8 @@ int main(int argc, char **argv) {
             {"camera", cams[cam.current]}, {"sound", SOUND_MODES[soundMode]}, {"hud", showHud ? "on" : "off"},
             {"traction-control", tractionControl ? "on" : "off"}, {"shadows", ren.shadows ? "on" : "off"},
             {"volume", vol}, {"time", hr}, {"day-minutes", dm},
+            {"steering", body.eng.manualSteer ? "manual" : "assisted"},
+            {"stability-control", body.eng.stabilityControl ? "on" : "off"},
         };
         if (!settings::save(settings::path(), kv)) std::fprintf(stderr, "drive: cannot write %s\n", settings::path().c_str());
     };
@@ -417,8 +436,7 @@ int main(int argc, char **argv) {
         typeId = p.id;
         variantName = p.variant;
         fitCar();
-        body.vLat = body.yawRate = 0.0;
-        tcGain = tcIntegral = 1.0;
+        body.stop();
         autoStartUntil = 1.2;
         say(std::string(type->name) + (variantName.empty() ? "" : " (" + variantName + ")"));
         saveSettings();
@@ -451,6 +469,8 @@ int main(int argc, char **argv) {
     int engineSteps = 0;
     double steerInput = 0.0;
 
+    // speed over the ground: engine_sim's drive.v runs along the car's path
+    auto groundSpeed = [&]() { return std::fabs(sim.drive.v); };
     if (audio) audio->muted = soundMode == 2;
     sf::Clock clock, titleClock;
     double physAccum = 0.0;
@@ -539,6 +559,14 @@ int main(int argc, char **argv) {
                     say(tractionControl ? "traction control on" : "traction control off");
                     break;
                 case K::N: hours = std::fmod(hours + (k->shift ? 23.0 : 1.0), 24.0); break;
+                case K::Y:
+                    body.eng.stabilityControl = !body.eng.stabilityControl;
+                    say(body.eng.stabilityControl ? "stability control on" : "stability control off");
+                    break;
+                case K::L:
+                    body.eng.manualSteer = !body.eng.manualSteer;
+                    say(body.eng.manualSteer ? "manual steering: full lock at any speed" : "assisted steering");
+                    break;
                 case K::G:
                     ren.shadows = !ren.shadows;
                     say(ren.shadows ? "shadows on" : "shadows off");
@@ -608,6 +636,7 @@ int main(int argc, char **argv) {
                                               : held(K::W) || held(K::Up) ? 1.0 : 0.0;
         sim.drive.brake = held(K::S) || held(K::Down);
         sim.drive.clutchPedal = held(K::C);
+        const bool handbrakeIn = held(K::LShift) || (opt.handbrakeFrom >= 0.0 && runTime >= opt.handbrakeFrom && runTime < opt.handbrakeTo);
 
         // steering: the keys, a held value, or the autosteer's pure pursuit of a point in the lane ahead
         if (autosteer) {
@@ -620,17 +649,18 @@ int main(int argc, char **argv) {
             double tx = t.x + aim * std::cos(t.heading), tz = t.z - aim * std::sin(t.heading);
             double dx = tx - body.x, dz = tz - body.z;
             // angle to the target from the heading, > 0 to the left
-            double ang = std::remainder(std::atan2(-dx, -dz) - body.yaw, 2.0 * PI);
+            // (from the path's direction, which the body may be off while it slides)
+            double ang = std::remainder(std::atan2(-dx, -dz) - body.pathYaw, 2.0 * PI);
             double kappa = 2.0 * std::sin(ang) / std::hypot(dx, dz);
             // the geometry's angle, plus the understeer's for the cornering this asks for
-            double want = std::atan(kappa * (body.P.a + body.P.b)) * 1.15 + body.understeer() * u * u * kappa / 9.81;
+            double want = std::atan(kappa * body.wheelbase()) * 1.15 + body.understeer() * u * u * kappa / 9.81;
             double lock = body.lockAt(u);
             steerInput = std::clamp(want / lock, -1.0, 1.0);
 
             // and a speed limit for the curves ahead: at each point within braking distance, the speed
             // its curve allows (CORNER_G of grip) plus what braking at BRAKE_G gains on the way there
             // (planned with margin: braking in a corner gets only the grip the cornering leaves)
-            const double CORNER_G = 0.45 * 9.81 * body.P.gripScale, BRAKE_G = 3.5;
+            const double CORNER_G = 0.45 * 9.81 * body.gripScale(), BRAKE_G = 3.5;
             double reach = u * u / (2.0 * BRAKE_G) + 40.0, allowed = 1e9;
             for (double d = 0.0; d <= reach; d += 5.0) {
                 double k = std::fabs(rd.at(body.s + d).k);
@@ -657,41 +687,9 @@ int main(int argc, char **argv) {
         while (physAccum >= PHYS_DT) {
             if (engineSteps++ % CHASSIS_EVERY == 0) {
                 const double cdt = CHASSIS_EVERY * PHYS_DT;
-                const double brakeForce = sim.drive.brake && std::fabs(sim.drive.v) > 0.05 ? sim.drive.mass() * fullBrakeDecel : 0.0;
-                sim.drive.extraResist = body.step(cdt, sim.drive.v, sim.drive.mass(), steerInput, rd, sim.drive.accel,
-                                                  sim.drive.tyreForce, brakeForce, sim.drive.slipRatio());
-                // the sideways dynamics' share of the speed along the heading (the steered tyres' drag,
-                // a rotating slide's sideways motion turning into forward or backward motion)
-                sim.drive.v += body.alongChange;
-                sim.drive.tractionPeak = body.tractionPeak;
-                // the car slows by what the tyres pass (held still, the brakes hold it fully)
-                sim.drive.P.brakeDecel = std::fabs(sim.drive.v) > 0.05 && sim.drive.brake ? body.brakeApplied / sim.drive.mass() : fullBrakeDecel;
-                sim.drive.tractionStiffness = body.tractionStiffness;
-                // traction control: it holds the driven wheels' slip near 8 % (about where the tyres
-                // push hardest) by trimming the fuel, as a real one cuts torque; the pedal (and so the
-                // gearbox's idea of how hard you are pushing) stays yours. Its share moves at a rate
-                // from how far the slip is from its target (proportional and integral; the fuel acts a combustion late)
+                body.step(cdt, sim, steerInput, rd, fullBrakeDecel, handbrakeIn);
                 double slip = sim.drive.slipRatio();
-                if (tractionControl) {
-                    // (the slip it watches is over at least 3 m/s: at walking pace the ratio jumps about)
-                    double seen = (sim.drive.vWheel - sim.drive.v) / std::max({std::fabs(sim.drive.v), std::fabs(sim.drive.vWheel), 3.0});
-                    // the slip it allows: 8 % going straight, less the harder the car corners (the
-                    // tyres' grip is shared: what spins away the cornering cannot have), and less
-                    // again once the car slides (sideslip past 2 degrees), as stability control does
-                    double cornering = std::min(1.0, std::fabs(body.latAccel) / (9.81 * body.P.gripScale));
-                    double beta = std::fabs(std::atan2(body.vLat, std::max(std::fabs(sim.drive.v), 1.0))) * 180.0 / PI;
-                    double target = 0.08 * (1.0 - 0.7 * cornering) * (1.0 - std::clamp((beta - 2.0) / 4.0, 0.0, 0.8));
-                    double err = std::clamp((target - seen) / target, -3.0, 1.0);
-                    tcIntegral = std::clamp(tcIntegral + cdt * (err > 0.0 ? 4.0 : 2.0) * err, 0.0, 1.0);
-                    tcGain = std::clamp(tcIntegral + 0.25 * err, 0.0, 1.0);
-                } else {
-                    tcGain = tcIntegral = 1.0;
-                }
-                sim.hostTrim = tcGain;
                 tyres.set(sim.drive.v, body.slipFront, body.slipRear, slip, static_cast<int>(body.ground));
-                // the grade along the heading, over the wheelbase, loads the engine
-                double front = body.groundAt(rd, 0.0, body.P.a), rear = body.groundAt(rd, 0.0, -body.P.b);
-                sim.drive.grade = (front - rear) / (body.P.a + body.P.b);
             }
             sim.step(PHYS_DT);
             float smp = snd->sample(sim);
@@ -854,12 +852,20 @@ int main(int argc, char **argv) {
                 hud.text(W - 16.f, ry, hudLayer::SMALL, "AUTOSTEER (P)", amber, 1.f);
                 ry += 22.f;
             }
-            if (!tractionControl) hud.text(W - 16.f, ry, hudLayer::SMALL, "TC OFF (X)", red, 1.f);
-            else if (tcGain < 0.95) hud.text(W - 16.f, ry, hudLayer::SMALL, "TC", amber, 1.f);
+            auto status = [&](const char *t, rgba c) {
+                hud.text(W - 16.f, ry, hudLayer::SMALL, t, c, 1.f);
+                ry += 22.f;
+            };
+            if (!tractionControl) status("TC OFF (X)", red);
+            else if (body.tcActing()) status("TC", amber);
+            if (!body.eng.stabilityControl) status("ESC OFF (Y)", red);
+            else if (body.escActing()) status("ESC", amber);
+            if (body.eng.manualSteer) status("MANUAL STEERING (L)", dim);
+            if (body.eng.handbrake) status("HANDBRAKE", amber);
             if (wallClock < noteUntil) hud.text(W * 0.5f, H * 0.22f, hudLayer::MEDIUM, note, white, 0.5f);
             if (sim.rpm() < 100.0 && !sim.starter && !menuOpen) hud.text(W * 0.5f, H * 0.32f, hudLayer::MEDIUM, "hold Space to start the engine", white, 0.5f);
             // bottom left: speed and distance
-            const double speed = std::hypot(sim.drive.v, body.vLat) * (imperial ? 2.236936 : 3.6);  // over the ground
+            const double speed = groundSpeed() * (imperial ? 2.236936 : 3.6);  // over the ground
             const double dist = sim.drive.distance / (imperial ? 1609.344 : 1000.0);
             hud.rect(12.f, H - 112.f, 250.f, 100.f, panel);
             std::snprintf(buf, sizeof buf, "%.0f", speed);
@@ -931,7 +937,7 @@ int main(int argc, char **argv) {
             char title[256];
             std::snprintf(title, sizeof title, "drive - %s - %4.0f rpm - %s%s - %3.0f %s - %.0f fps, physics %2.0f%%",
                           type->name, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.automatic ? " auto" : "",
-                          std::hypot(sim.drive.v, body.vLat) * (imperial ? 2.236936 : 3.6), imperial ? "mph" : "km/h", fps, load);
+                          groundSpeed() * (imperial ? 2.236936 : 3.6), imperial ? "mph" : "km/h", fps, load);
             window.setTitle(title);
             titleClock.restart();
             physTime = frameTime = 0.0;
@@ -945,8 +951,8 @@ int main(int argc, char **argv) {
                         sim.time, body.s, sim.drive.v * 3.6, sim.rpm(), gearName(sim.drive).c_str(), sim.drive.grade * 100.0,
                         std::fabs(h.k) > 1e-6 ? std::to_string(static_cast<int>(1.0 / h.k)).c_str() : "-", body.lateral,
                         body.steer * 180.0 / PI, body.latAccel,
-                        std::atan2(body.vLat, std::max(std::fabs(sim.drive.v), 0.1)) * 180.0 / PI, body.yawRate * 180.0 / PI, body.vLat,
-                        sim.drive.slipRatio(), tcGain,
+                        body.sideslip * 180.0 / PI,
+                        body.yawRate * 180.0 / PI, body.vLat, sim.drive.slipRatio(), body.tcGain,
                         sim.drive.extraResist, ground);
         }
 
